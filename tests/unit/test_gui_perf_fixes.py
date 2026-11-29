@@ -294,7 +294,6 @@ class GuiPerfFixesTests(unittest.TestCase):
         self.assertEqual(view.layout_changes, 0, "initial bind() must not call _layout_changing()")
 
         body_widget = row._col
-        first_action = row.actions.get_first_child()
 
         # Selection toggle updates CSS class synchronously with zero rebuild
         m.selected = True
@@ -341,8 +340,6 @@ class GuiPerfFixesTests(unittest.TestCase):
         _pump_idle()
         self.assertEqual(build_calls, 2)
         self.assertIsNotNone(row._failed_widget)
-        # Hover bar buttons were reused across rebuilds
-        self.assertIs(row.actions.get_first_child(), first_action)
 
         # Reply preview resolves in-place without full rebuild
         m2 = MessageItem(
@@ -362,14 +359,11 @@ class GuiPerfFixesTests(unittest.TestCase):
         _pump_idle()
         self.assertEqual(build_calls, 3)
         self.assertEqual(row._reply_text_lbl.get_text(), "loaded preview")
-        # Hover bar buttons still reused across bind() recycle
-        self.assertIs(row.actions.get_first_child(), first_action)
 
         # Recycling to a status row resets time_hover so no stale detached label is held
         m_status = MessageItem(id=12, chat_id=1, timestamp=1_700_000_120_000, direction=0, kind="status", body="joined")
         row.bind(m_status, m2)
         self.assertIsNone(row.time_hover)
-        self.assertIsNone(row.react_button)
 
         row.unbind()
 

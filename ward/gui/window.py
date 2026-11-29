@@ -337,6 +337,8 @@ class MainWindow(Adw.ApplicationWindow):
     def _zoom(self, delta: int) -> None:
         cur = self.settings["appearance.text_scale"]
         self.settings["appearance.text_scale"] = 100 if delta == 0 else max(80, min(200, cur + delta))
+        if hasattr(self, "conversation") and getattr(self.conversation, "composer", None) is not None:
+            self.conversation.composer._queue_fit()
 
     def _pick_account(self, cb) -> None:
         accounts = [a for a in self.core.accounts.list() if a.enabled]

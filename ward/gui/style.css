@@ -37,7 +37,7 @@
 .message-list > row:hover { background: none; }
 .message-row { padding: 2px 12px; }
 .message-row.first { padding-top: 8px; }
-.message-row:hover { background-color: alpha(@window_fg_color, 0.03); }
+.message-row:hover, .message-row.hovered { background-color: alpha(@window_fg_color, 0.03); }
 .message-row.selected { background-color: alpha(@accent_bg_color, 0.15); }
 .message-row.highlight { background-color: alpha(@warning_color, 0.12); }
 .message-row.mention { background-color: alpha(@accent_bg_color, 0.07); }
@@ -90,7 +90,6 @@ button.message-meta { padding: 0 4px; min-height: 0; min-width: 0; font-weight: 
 .hover-bar {
   background-color: @popover_bg_color; border-radius: 10px; padding: 2px;
   box-shadow: 0 1px 3px alpha(black, 0.2), 0 0 0 1px alpha(black, 0.05);
-  transform: translate(0, -5px);
 }
 .hover-bar button { min-width: 28px; min-height: 28px; padding: 0 4px; }
 

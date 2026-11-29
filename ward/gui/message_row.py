@@ -78,8 +78,6 @@ class MessageRow(Gtk.Box):
         self._showing_failed = False
         self._showing_edited = False
         self._att_pics: list[Gtk.Picture] = []
-        self._hover_quick: tuple[str, ...] | None = None
-        self._react_btn: Gtk.MenuButton | None = None
         # the content is wrapped so a newly sent or received message can slide up into its place
         self.reveal = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.NONE, transition_duration=200,
                                    overflow=Gtk.Overflow.HIDDEN)
@@ -90,19 +88,8 @@ class MessageRow(Gtk.Box):
         self.append(self.reveal)
         self.separator = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.content.append(self.separator)
-        self.overlay = Gtk.Overlay()
-        self.content.append(self.overlay)
         self.row = Gtk.Box(spacing=10, css_classes=["message-row"])
-        self.overlay.set_child(self.row)
-        # quick reactions and reply: a floating pill over the top-right corner, as in Discord, so showing it
-        # never takes room from the message or moves the rows below
-        # Keep the pill visible and fade it instead of toggling visibility: toggling a descendant's visibility
-        # makes GtkListView reset the scroll position.  It is not measured either, so it takes no row space.
-        self.actions = Gtk.Box(spacing=0, css_classes=["hover-bar"], opacity=0, sensitive=False,
-                               halign=Gtk.Align.END, valign=Gtk.Align.START, margin_top=2, margin_end=12)
-        self.overlay.add_overlay(self.actions)
-        self.overlay.set_measure_overlay(self.actions, False)
-        self.hover = None
+        self.content.append(self.row)
         motion = Gtk.EventControllerMotion()
         motion.connect("enter", lambda *_: self._hover(True))
         motion.connect("leave", lambda *_: self._hover(False))
@@ -134,8 +121,6 @@ class MessageRow(Gtk.Box):
         self._dirty_reply = False
 
     def _clear_build_refs(self) -> None:
-        self.hover = None
-        self.react_button = None
         self.time_hover = None
         self._col = None
         self._meta_container = None
@@ -310,6 +295,7 @@ class MessageRow(Gtk.Box):
             self._reveal_idle = 0
         self.reveal.set_transition_type(Gtk.RevealerTransitionType.NONE)
         self.reveal.set_reveal_child(False)
+        self.reveal.set_transition_duration(200)
         self.reveal.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
         self._reveal_idle = GLib.idle_add(self._reveal_content)
 
@@ -337,12 +323,10 @@ class MessageRow(Gtk.Box):
         widgets.clear(self.separator)
         widgets.clear(self.row)
         self._clear_build_refs()
-        self.actions.set_opacity(0)
-        self.actions.set_sensitive(False)
         settings = self.view.settings
         layout = settings["appearance.layout"]
         self._layout = layout
-        for c in ("first", "outgoing", "selected", "highlight", "mention"):
+        for c in ("first", "outgoing", "selected", "highlight", "mention", "hovered"):
             self.row.remove_css_class(c)
         # date separator and "new messages" line
         if prev is None or not widgets.same_day(prev.timestamp, m.timestamp):
@@ -434,7 +418,6 @@ class MessageRow(Gtk.Box):
             self._bubbles_meta = meta
             self._meta_icons(meta, m)
             col.append(meta)
-        self._add_hover_bar(m)
 
     def _call_line(self, m: MessageItem) -> Gtk.Widget:
         """A call: who called, how it ended or how long it lasted, and a button to call back."""
@@ -470,7 +453,6 @@ class MessageRow(Gtk.Box):
         if not m.retracted:
             for att in m.attachments:
                 self.row.append(self._attachment(m, att))
-        self._add_hover_bar(m)
 
     def _name_markup(self, m: MessageItem, dark: bool | None = None) -> str:
         name = self.view.display_name(m)
@@ -736,38 +718,10 @@ class MessageRow(Gtk.Box):
         box.append(retry)
         return box
 
-    # ------------------------------------------------------------------ hover bar and menu
-    def _add_hover_bar(self, m: MessageItem) -> None:
-        if m.retracted or m.kind == "status":
-            return
-        quick = tuple(self.view.settings["chats.quick_reactions"][:3])
-        bar = self.actions
-        if self._hover_quick != quick:
-            widgets.clear(bar)
-            for e in quick:
-                b = Gtk.Button(label=e, css_classes=["flat"], tooltip_text=_("React with %s") % e)
-                b.connect("clicked", lambda _b, e=e: self.msg is not None and self.view.react(self.msg, e))
-                bar.append(b)
-            more = Gtk.MenuButton(icon_name="ward-react-symbolic", css_classes=["flat"], tooltip_text=_("Add reaction"))
-            # keep the bar (and so the picker) while the picker is open: the pointer leaves the row to use it
-            widgets.emoji_button(more, self.view.settings,
-                                 lambda e: self.msg is not None and self.view.react(self.msg, e),
-                                 lambda: self._hover(False))
-            self._react_btn = more
-            bar.append(more)
-            reply = Gtk.Button(icon_name="ward-reply-symbolic", css_classes=["flat"], tooltip_text=_("Reply"))
-            reply.connect("clicked", lambda *_: self.msg is not None and self.view.start_reply(self.msg))
-            bar.append(reply)
-            self._hover_quick = quick
-        self.react_button = self._react_btn
-        self.hover = bar
-
+    # ------------------------------------------------------------------ hover and menu
     def _hover(self, inside: bool) -> None:
-        if self.hover is not None:
-            if not inside and getattr(self, "react_button", None) is not None and self.react_button.get_active():
-                return
-            self.hover.set_opacity(1 if inside else 0)
-            self.hover.set_sensitive(inside)
+        if hasattr(self.view, "on_row_hover"):
+            self.view.on_row_hover(self, inside)
         if self.time_hover is not None and self.view.settings["appearance.timestamps"] == "hover":
             self.time_hover.set_opacity(1 if inside else 0)
 

@@ -8,7 +8,7 @@ import logging
 import os
 import shutil
 
-from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Graphene, Gtk, Pango
 
 from ..core import search as search_mod
 from ..core.markup.emoji import emoji_only
@@ -256,6 +256,22 @@ class ConversationView(Gtk.Box):
 
         overlay = Gtk.Overlay()
         overlay.set_child(self.scroller)
+        self.list_overlay = overlay
+        self._hover_row: MessageRow | None = None
+        self._hover_msg: MessageItem | None = None
+        self._hover_quick: tuple[str, ...] | None = None
+        self._hover_react_btn: Gtk.MenuButton | None = None
+        self._row_hovered = False
+        self._pill_hovered = False
+        self._hover_hide_timer = 0
+        self.hover_bar = Gtk.Box(spacing=0, css_classes=["hover-bar"], opacity=0, sensitive=False, visible=False)
+        pill_motion = Gtk.EventControllerMotion()
+        pill_motion.connect("enter", lambda *_: self._on_pill_hover(True))
+        pill_motion.connect("leave", lambda *_: self._on_pill_hover(False))
+        self.hover_bar.add_controller(pill_motion)
+        overlay.connect("get-child-position", self._position_hover_bar)
+        overlay.add_overlay(self.hover_bar)
+        overlay.set_measure_overlay(self.hover_bar, False)
         self.jump_button = Gtk.Button(icon_name="go-bottom-symbolic", css_classes=["circular", "osd", "jump-button"],
                                       halign=Gtk.Align.END, valign=Gtk.Align.END, visible=False,
                                       tooltip_text=_("Jump to the latest message"))
@@ -354,7 +370,108 @@ class ConversationView(Gtk.Box):
             cb(m, m.attachments[i])
 
     # ================================================================== showing a chat
+    def _cancel_hover_timer(self) -> None:
+        if getattr(self, "_hover_hide_timer", 0):
+            GLib.source_remove(self._hover_hide_timer)
+            self._hover_hide_timer = 0
+
+    def _ensure_hover_bar(self) -> None:
+        quick = tuple(self.settings["chats.quick_reactions"][:3])
+        if self._hover_quick == quick:
+            return
+        widgets.clear(self.hover_bar)
+        for e in quick:
+            b = Gtk.Button(label=e, css_classes=["flat"], tooltip_text=_("React with %s") % e)
+            b.connect("clicked", lambda _b, e=e: self._hover_msg is not None and self.react(self._hover_msg, e))
+            self.hover_bar.append(b)
+        more = Gtk.MenuButton(icon_name="ward-react-symbolic", css_classes=["flat"], tooltip_text=_("Add reaction"))
+        widgets.emoji_button(more, self.settings,
+                             lambda e: self._hover_msg is not None and self.react(self._hover_msg, e),
+                             self._schedule_hover_hide)
+        self._hover_react_btn = more
+        self.hover_bar.append(more)
+        reply = Gtk.Button(icon_name="ward-reply-symbolic", css_classes=["flat"], tooltip_text=_("Reply"))
+        reply.connect("clicked", lambda *_: self._hover_msg is not None and self.start_reply(self._hover_msg))
+        self.hover_bar.append(reply)
+        self._hover_quick = quick
+
+    def _on_pill_hover(self, inside: bool) -> None:
+        self._pill_hovered = inside
+        if inside:
+            self._cancel_hover_timer()
+        else:
+            self._schedule_hover_hide()
+
+    def _schedule_hover_hide(self) -> None:
+        self._cancel_hover_timer()
+        self._hover_hide_timer = GLib.timeout_add(30, self._check_hover_hide)
+
+    def _check_hover_hide(self) -> bool:
+        self._hover_hide_timer = 0
+        if self._row_hovered or self._pill_hovered:
+            return False
+        if self._hover_react_btn is not None and self._hover_react_btn.get_active():
+            return False
+        self._hide_hover_bar()
+        return False
+
+    def _hide_hover_bar(self) -> None:
+        self._cancel_hover_timer()
+        self._row_hovered = False
+        self._pill_hovered = False
+        if getattr(self, "_hover_row", None) is not None:
+            if hasattr(self._hover_row, "row"):
+                self._hover_row.row.remove_css_class("hovered")
+            self._hover_row = None
+        self._hover_msg = None
+        if hasattr(self, "hover_bar"):
+            self.hover_bar.set_opacity(0)
+            self.hover_bar.set_sensitive(False)
+            self.hover_bar.set_visible(False)
+
+    def _position_hover_bar(self, _overlay, widget, alloc: Gdk.Rectangle) -> bool:
+        if widget is not getattr(self, "hover_bar", None) or getattr(self, "_hover_row", None) is None:
+            return False
+        ok, pt = self._hover_row.row.compute_point(self.list_overlay, Graphene.Point.zero())
+        if not ok:
+            return False
+        nat = self.hover_bar.get_preferred_size()[1]
+        w = max(1, nat.width)
+        h = max(28, nat.height)
+        ow = max(w, self.list_overlay.get_width())
+        alloc.x = max(4, (ow - w) // 2)
+        alloc.y = max(2, int(round(pt.y - h + 5)))
+        alloc.width = w
+        alloc.height = h
+        return True
+
+    def on_row_hover(self, row: MessageRow, inside: bool) -> None:
+        if not hasattr(self, "hover_bar"):
+            return
+        if not inside:
+            if self._hover_row is row:
+                self._row_hovered = False
+                self._schedule_hover_hide()
+            return
+        msg = row.msg
+        if msg is None or msg.retracted or msg.kind == "status":
+            self._hide_hover_bar()
+            return
+        self._cancel_hover_timer()
+        if self._hover_row is not None and self._hover_row is not row and hasattr(self._hover_row, "row"):
+            self._hover_row.row.remove_css_class("hovered")
+        self._hover_row = row
+        self._hover_msg = msg
+        self._row_hovered = True
+        row.row.add_css_class("hovered")
+        self._ensure_hover_bar()
+        self.hover_bar.set_visible(True)
+        self.hover_bar.set_opacity(1)
+        self.hover_bar.set_sensitive(True)
+        self.list_overlay.queue_allocate()
+
     def show_chat(self, chat: ChatItem | None) -> None:
+        self._hide_hover_bar()
         if chat is self.chat:
             return
         self._open_seq += 1
@@ -541,6 +658,8 @@ class ConversationView(Gtk.Box):
 
     def _unbind_row(self, _f, item: Gtk.ListItem) -> None:
         row: MessageRow = item.get_child()
+        if getattr(self, "_hover_row", None) is row:
+            self._hide_hover_bar()
         if row.msg is not None and self.rows.get(row.msg.id) is row:
             del self.rows[row.msg.id]
         row.unbind()
@@ -606,6 +725,7 @@ class ConversationView(Gtk.Box):
         # is put back at the bottom if the move came from a re-measure.
         if not hasattr(self, "vadj"):
             return
+        self._hide_hover_bar()
         value = adj.get_value()
         previous = self._last_value
         self._last_value = value
@@ -708,7 +828,9 @@ class ConversationView(Gtk.Box):
 
     def _queue_settle_bottom(self) -> None:
         if not getattr(self, "_settle_idle", 0):
-            self._settle_idle = GLib.idle_add(self._run_settle_idle)
+            # Run after GTK layout (HIGH_IDLE + 10) and before paint (HIGH_IDLE + 20) so frames
+            # during a slide-up animation never render clipped and snap on the next frame.
+            self._settle_idle = GLib.idle_add(self._run_settle_idle, priority=GLib.PRIORITY_HIGH_IDLE + 15)
 
     def _run_settle_idle(self) -> bool:
         self._settle_idle = 0
@@ -725,13 +847,13 @@ class ConversationView(Gtk.Box):
         n = self.ml.store.get_n_items() if self.ml is not None else 0
         newest = self.ml.store.get_item(n - 1) if n else None
         unbound = newest is not None and newest.id not in self.rows
-        if n and (force or unbound or not self._at_bottom() or self.vadj.get_upper() <= self.vadj.get_page_size()):
+        if n and (force or unbound):
             self.list.scroll_to(n - 1, Gtk.ListScrollFlags.NONE, None)
         target = max(0.0, self.vadj.get_upper() - self.vadj.get_page_size())
         self._set_vadj(target)
         self._set_jump(False)
-        # settle during and right after the 200ms message slide-up animation
-        for delay in (50, 220, 350):
+        # settle right after the 200ms message slide-up animation finishes
+        for delay in (220, 350):
             self._settle_sources.append(GLib.timeout_add(delay, self._settle_bottom))
         return False
 

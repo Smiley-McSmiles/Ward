@@ -50,7 +50,8 @@ def _apply() -> None:
                    "@define-color accent_fg_color #ffffff;" % (acc, acc))
     scale = int(_state["scale"])
     if scale != 100:
-        css.append(".message-text, .chat-row-title, .chat-row-preview { font-size: %d%%; }" % scale)
+        css.append(".message-text, .message-sender, .chat-row-title, .chat-row-preview, .composer-box textview, "
+                   ".composer-box .dim-label { font-size: %d%%; }" % scale)
     if _state["font"]:
         css.append(".message-text { font-family: \"%s\"; }" % _state["font"].replace('"', ""))
     if _state["code_font"]:

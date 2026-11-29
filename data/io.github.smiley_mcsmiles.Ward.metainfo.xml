@@ -82,6 +82,9 @@
         <ul>
           <li>Fix chat image attachments intermittently rendering blank when decoded asynchronously</li>
           <li>Require python3-pip in the RPM package and fix target verification in ward.extras</li>
+          <li>Scale composer input and sender names with text zoom shortcuts</li>
+          <li>Fix new-message slide-up animation jitter against bottom-snapping</li>
+          <li>Float the quick-reactions pill independently above hovered messages so it never blocks code-block copy buttons or single-line text</li>
         </ul>
       </description>
     </release>

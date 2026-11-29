@@ -4,6 +4,9 @@
 
 - Fix chat image attachments intermittently rendering empty when `texture_async` finishes after `Gtk.Picture` leaves local scope, and fall back to the full image if a thumbnail fails to decode.
 - Require `python3-pip` in the RPM spec so fresh Fedora installs always have `pip` available for OMEMO setup, and include `--target` in `ward.extras.check()` verification.
+- Scale the chat composer input, placeholder, and sender names (in IRC/compact and list views) with the text zoom shortcuts (`Ctrl++` / `Ctrl+-` / `Ctrl+0`).
+- Fix new-message `SLIDE_UP` animation glitching against bottom-snapping by settling scroll position between GTK layout and paint (`PRIORITY_HIGH_IDLE + 15`) and matching the 200 ms reveal duration.
+- Float a single shared reaction pill on `ConversationView`'s overlay (via `get-child-position`) centered above the hovered message with a 5 px overlap, keeping single-line text and top-right code-block copy buttons unobstructed.
 
 ## v1.0.8 (2026-11-28)
 
