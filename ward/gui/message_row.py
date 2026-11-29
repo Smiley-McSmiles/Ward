@@ -108,6 +108,7 @@ class MessageRow(Gtk.Box):
         # rows are recycled: always start visible and without a transition from the previous message
         self.reveal.set_transition_type(Gtk.RevealerTransitionType.NONE)
         self.reveal.set_reveal_child(True)
+        self.row.remove_css_class("animate-enter")
         self.msg = msg
         for prop in ("body", "edited", "retracted", "status", "error", "reactions-rev", "attachments-rev",
                      "trust", "selected", "reply-preview"):
@@ -288,21 +289,22 @@ class MessageRow(Gtk.Box):
         if not enabled:
             self.reveal.set_transition_type(Gtk.RevealerTransitionType.NONE)
             self.reveal.set_reveal_child(True)
+            self.row.remove_css_class("animate-enter")
             return
-        # collapse without animating that, then reveal in the next frame so the slide starts at the bottom
+        # Keep the row at its full final height so GtkListView scrolls once without snapping,
+        # and play a GPU-only CSS slide-up + fade-in on the row.
         if self._reveal_idle:
             GLib.source_remove(self._reveal_idle)
             self._reveal_idle = 0
         self.reveal.set_transition_type(Gtk.RevealerTransitionType.NONE)
-        self.reveal.set_reveal_child(False)
-        self.reveal.set_transition_duration(200)
-        self.reveal.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
+        self.reveal.set_reveal_child(True)
+        self.row.remove_css_class("animate-enter")
         self._reveal_idle = GLib.idle_add(self._reveal_content)
 
     def _reveal_content(self) -> bool:
         self._reveal_idle = 0
-        if hasattr(self, "reveal") and self.msg is not None:
-            self.reveal.set_reveal_child(True)
+        if hasattr(self, "row") and self.msg is not None:
+            self.row.add_css_class("animate-enter")
         return False
 
     def _on_revealed(self, *_a) -> None:
@@ -382,9 +384,13 @@ class MessageRow(Gtk.Box):
             col.set_hexpand(False)
             col.set_halign(Gtk.Align.END if m.outgoing else Gtk.Align.START)
             self.row.set_halign(Gtk.Align.FILL)
-            # A Gtk.Box packs its children along the main axis and ignores their halign there: give the bubble an
-            # expanding box that fills the row, so the box can align it left or right.
-            wrap = Gtk.Box(hexpand=True, halign=Gtk.Align.END if m.outgoing else Gtk.Align.START)
+            # Use a vertical Gtk.Box with halign=FILL so it spans the row width (preventing off-screen clipping)
+            # while still respecting col's horizontal halign (END for outgoing, START for incoming).
+            wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, halign=Gtk.Align.FILL)
+            if m.outgoing:
+                wrap.set_margin_start(48)
+            else:
+                wrap.set_margin_end(48)
             wrap.append(col)
             self.row.append(wrap)
         else:

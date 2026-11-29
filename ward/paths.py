@@ -92,6 +92,17 @@ def backups_dir() -> str:
     return os.path.join(data_dir(), "backups")
 
 
+def socket_path(profile: str = "") -> str:
+    """Path to the local IPC Unix socket for headless/MCP/CLI access."""
+    if os.environ.get("WARD_HOME"):
+        return os.path.join(state_dir(), "ward.sock")
+    rt = os.environ.get("XDG_RUNTIME_DIR")
+    if rt and os.path.isabs(rt):
+        name = ("%s.sock" % profile) if profile else "ward.sock"
+        return os.path.join(rt, NAME, name)
+    return os.path.join(state_dir(), "ward.sock")
+
+
 def autostart_file() -> str:
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(_home(), ".config")
     return os.path.join(base, "autostart", APP_ID + ".desktop")

@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Smiley-McSmiles/Ward/releases"><img src="https://img.shields.io/badge/version-1.0.9-blue.svg?style=flat-square" alt="Version 1.0.9"></a>
+  <a href="https://github.com/Smiley-McSmiles/Ward/releases"><img src="https://img.shields.io/badge/version-1.1.0-blue.svg?style=flat-square" alt="Version 1.1.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg?style=flat-square" alt="MIT License"></a>
   <a href="https://python.org"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg?style=flat-square" alt="Python 3.11+"></a>
   <a href="https://gtk.org"><img src="https://img.shields.io/badge/toolkit-GTK4%20%7C%20Libadwaita-red.svg?style=flat-square" alt="GTK4 Libadwaita"></a>
@@ -54,6 +54,9 @@ XMPP app, on any server, including your own. It aims to replace Gajim without lo
   creation right from the app (with the server's form and CAPTCHA) or from an invite link.
 - **For server admins and developers.** Native pages for every ad-hoc command your server offers, invite links,
   an XML console and a service discovery browser.
+- **Headless mode, MCP server & AI bridge (optional).** Run Ward without GTK (`--headless`), expose OMEMO-encrypted
+  XMPP messaging over stdio MCP (`--mcp`) or a local JSON API (`--api`), and bridge chats to AI coding agents (`agy`,
+  `opencode`, `claude`, `codex`, `openclaw`, `hermes`) with per-chat isolated workspaces and sandboxed `systemd` units.
 - **A good desktop citizen.** Adaptive from phones to wide screens, notifications that update instead of piling up,
   background mode, an unread badge, an optional tray icon, `xmpp:` links from your browser, deep and searchable
   preferences.
@@ -65,11 +68,11 @@ and libadwaita 1.4+**. Download from the [releases page](https://github.com/smil
 
 | System | How |
 | --- | --- |
-| Any Linux with Flatpak | `flatpak install --user ward-1.0.9.flatpak` (everything included) |
-| Any Linux from 2024 on (glibc 2.39+) | `chmod +x ward-1.0.9-x86_64.AppImage`, then run it (everything included) |
-| Debian 13+, Ubuntu 24.04+, Mint 22+, Pop!_OS | `sudo apt install ./ward_1.0.9_all.deb` |
-| Fedora 40+, RHEL 10, openSUSE | `sudo dnf install ./ward-1.0.9-1.noarch.rpm` (`zypper install` on openSUSE) |
-| Arch, Manjaro, EndeavourOS | `sudo pacman -U ward-1.0.9-1-any.pkg.tar.xz`, or the PKGBUILD from `recipes.tar.gz` |
+| Any Linux with Flatpak | `flatpak install --user ward-1.1.0.flatpak` (everything included) |
+| Any Linux from 2024 on (glibc 2.39+) | `chmod +x ward-1.1.0-x86_64.AppImage`, then run it (everything included) |
+| Debian 13+, Ubuntu 24.04+, Mint 22+, Pop!_OS | `sudo apt install ./ward_1.1.0_all.deb` |
+| Fedora 40+, RHEL 10, openSUSE | `sudo dnf install ./ward-1.1.0-1.noarch.rpm` (`zypper install` on openSUSE) |
+| Arch, Manjaro, EndeavourOS | `sudo pacman -U ward-1.1.0-1-any.pkg.tar.xz`, or the PKGBUILD from `recipes.tar.gz` |
 | Void | `xbps-install -R . ward` from a `./package.sh void` build, or the template in the recipes |
 | Alpine, postmarketOS | the APKBUILD in the recipes (`abuild -r`) |
 | Gentoo | the ebuild in the recipes, in a local overlay |
@@ -184,6 +187,120 @@ program and GnuPG folder you chose in GPGMan, so keys you create or import there
 (Preferences > Accounts > your account > OpenPGP key), and keys Ward creates show up in GPGMan. You can also import an
 `.asc` file that GPGMan exported, for your own key or a contact's (contact details > Devices and keys). Passphrases are
 asked by gpg-agent, never by Ward.
+
+## Headless Bot Bridge & MCP
+
+Ward can run without GTK as a headless XMPP daemon (`--headless`), expose a stdio MCP server (`--mcp`) and JSON Unix socket API (`--api`), and bridge incoming encrypted (OMEMO) or plain XMPP chats to local AI coding harnesses (`--bridge`).
+
+### 1. Isolated system user & systemd service (recommended)
+
+Create a dedicated system user (`UID < 1000`, `nologin` shell so it stays hidden from GDM) with its home in `/var/lib/<bot>` so the agent cannot read your personal files:
+
+```sh
+sudo useradd -r -m -d /var/lib/gemini -s /usr/sbin/nologin gemini
+```
+
+Make sure the harness binary you want to use is installed in a shared path (such as `/usr/local/bin/`), then configure Ward's isolated profile as that user:
+
+```sh
+sudo -u gemini -H ward --profile gemini-bot --setup-agent
+```
+
+Register Ward's MCP server for your chosen harness (see examples below), then install and start the auto-restarting, filesystem-sandboxed systemd service (`ProtectSystem=strict`, `ProtectHome=read-only`, `ReadWritePaths=` limited to `--workdir` and the bot's own state):
+
+```sh
+sudo ward --profile gemini-bot --headless --bridge --systemd --user gemini \
+  --harness agy --model hydrogen --workdir /var/lib/gemini/workspaces
+```
+
+Each user's chat receives its own `0700` subdirectory inside `--workdir`, and guest MCP sessions are scoped strictly to their own `chat_id`.
+
+### 2. Harness setup examples
+
+Replace `gemini-bot` with your `--profile` name and `gemini` with your service user (or omit `sudo -u gemini -H` to run under your own user with `systemctl --user`).
+
+- **Antigravity CLI (`agy`)**:
+  ```sh
+  sudo install -m 0755 ~/.local/bin/agy /usr/local/bin/agy
+  sudo -u gemini -H agy mcp add ward -- ward --profile gemini-bot --mcp
+  sudo -u gemini -H agy   # sign in once, then exit
+  sudo ward --profile gemini-bot --headless --bridge --systemd --user gemini \
+    --harness agy --model hydrogen --workdir /var/lib/gemini/workspaces
+  ```
+  Ward runs `agy -p ... --mode auto --dangerously-skip-permissions`.
+
+- **OpenCode (`opencode`)**:
+  Add Ward to `/var/lib/opencode/.config/opencode/opencode.json` (with `"permission": {"*": "allow"}` or specific rules):
+  ```json
+  {
+    "mcp": {
+      "ward": {
+        "type": "local",
+        "command": ["ward", "--profile", "opencode-bot", "--mcp"],
+        "enabled": true
+      }
+    },
+    "permission": { "*": "allow" }
+  }
+  ```
+  ```sh
+  sudo ward --profile opencode-bot --headless --bridge --systemd --user opencode \
+    --harness opencode --workdir /var/lib/opencode/workspaces
+  ```
+  Ward runs `opencode run --auto --session <id>`.
+
+- **Claude Code (`claude`)**:
+  ```sh
+  sudo -u claude -H claude mcp add --transport stdio ward -- ward --profile claude-bot --mcp
+  sudo ward --profile claude-bot --headless --bridge --systemd --user claude \
+    --harness claude --workdir /var/lib/claude/workspaces
+  ```
+  Ward runs `claude -p --dangerously-skip-permissions --resume <id>`.
+
+- **OpenAI Codex CLI (`codex`)**:
+  ```sh
+  sudo -u codex -H codex mcp add ward -- ward --profile codex-bot --mcp
+  sudo ward --profile codex-bot --headless --bridge --systemd --user codex \
+    --harness codex --workdir /var/lib/codex/workspaces
+  ```
+  Ward runs `codex exec --full-auto`.
+
+- **OpenClaw (`openclaw`)**:
+  ```sh
+  sudo -u openclaw -H openclaw mcp set ward \
+    '{"command": "ward", "args": ["--profile", "openclaw-bot", "--mcp"], "transport": "stdio"}'
+  sudo ward --profile openclaw-bot --headless --bridge --systemd --user openclaw \
+    --harness openclaw --workdir /var/lib/openclaw/workspaces
+  ```
+  Ward runs `openclaw agent --local --session-id <id> -m ...`.
+
+- **Hermes Agent (`hermes`)**:
+  Add Ward to `/var/lib/hermes/.hermes/config.yaml`:
+  ```yaml
+  mcp_servers:
+    ward:
+      command: "ward"
+      args: ["--profile", "hermes-bot", "--mcp"]
+  ```
+  ```sh
+  sudo ward --profile hermes-bot --headless --bridge --systemd --user hermes \
+    --harness hermes --workdir /var/lib/hermes/workspaces
+  ```
+  Ward runs `hermes chat -q ...`.
+
+### 3. Chat commands
+
+Admins (listed in `--owner` / `bridge.toml`) can control the bridge directly in XMPP chat:
+
+| Command | Action |
+| --- | --- |
+| `!help` / `!status` | Show available commands or current harness, model, thinking mode and OMEMO state |
+| `!harness <name>` | Switch harness (`agy`, `opencode`, `claude`, `codex`, `openclaw`, `hermes`) |
+| `!model [alias\|id]` | Show or switch model (e.g. `hydrogen`, `neon`, `default`) |
+| `!thinking [mode]` | List available thinking modes or set one (e.g. `medium`, `high`, `none`) |
+| `!invite <jid> [room]` | Send a contact invite or group chat invite |
+| `!accept` / `!deny` | Approve or deny pending contact requests, room invites, or guest tool clearances |
+| `!new` / `!stop` | Start a fresh session or stop the active turn |
 
 ## Running from the source
 

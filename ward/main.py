@@ -24,6 +24,23 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("-q", "--quit", action="store_true", help="quit the running instance")
     p.add_argument("--check", action="store_true", help="show which libraries and features are available")
     p.add_argument("--memory-report", action="store_true", help="show where the running Ward's memory goes")
+    p.add_argument("--profile", default="", metavar="NAME", help="use an isolated profile directory (sets WARD_HOME)")
+    p.add_argument("--headless", action="store_true", help="run Ward core + local JSON API without GTK")
+    p.add_argument("--bridge", action="store_true", help="enable the AI harness bridge in headless mode")
+    p.add_argument("--systemd", action="store_true",
+                   help="install and start a systemd --user auto-restarting service for headless bridge mode")
+    p.add_argument("--mcp", action="store_true", help="run the stdio MCP server")
+    p.add_argument("--api", nargs="+", metavar=("METHOD", "JSON"), help="call the running Ward JSON API")
+    p.add_argument("--setup-agent", action="store_true", help="configure an agent XMPP account from the CLI")
+    p.add_argument("--jid", default="", help="agent JID for --setup-agent")
+    p.add_argument("--password-file", default="", help="password file for --setup-agent")
+    p.add_argument("--owner", action="append", default=[], help="owner bare JID for --setup-agent")
+    p.add_argument("--harness", default="", help="default harness (e.g. agy, opencode, claude)")
+    p.add_argument("--model", default="", help="default model or alias (e.g. hydrogen)")
+    p.add_argument("--workdir", default="", metavar="DIR",
+                   help="base workspace directory for per-chat isolated agent directories")
+    p.add_argument("--user", default="", metavar="USER",
+                   help="OS user to run the service/bridge as (locks filesystem access to that user + --workdir)")
     p.add_argument("--debug", action="store_true", help="verbose logging to the terminal")
     p.add_argument("--version", action="version", version="%s v%s" % (APP_NAME, __version__))
     return p
@@ -75,7 +92,10 @@ def _software_only(renderer: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
     args = _parser().parse_args(argv[1:])
-    from . import extras, i18n, log
+    if args.profile and not os.environ.get("WARD_HOME"):
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+        os.environ["WARD_HOME"] = os.path.join(base, "ward-profiles", args.profile)
+    from . import extras, i18n, log, paths
 
     extras.activate()
 
@@ -90,6 +110,37 @@ def main(argv: list[str] | None = None) -> int:
         from . import memreport
 
         return memreport.run()
+    if args.systemd:
+        from . import headless
+
+        return headless.install_systemd_service(
+            profile=args.profile, harness=args.harness, model=args.model,
+            workdir=args.workdir, user=args.user, debug=args.debug)
+    if args.user and os.geteuid() == 0:
+        import pwd
+        pw = pwd.getpwnam(args.user)
+        os.environ["HOME"] = pw.pw_dir
+        os.environ["USER"] = pw.pw_name
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
+    if args.setup_agent or args.headless or args.mcp or args.api:
+        from . import aio, headless
+        from .mcp.server import run_mcp
+
+        sock = os.environ.get("WARD_SOCKET") or paths.socket_path(args.profile)
+        loop = aio.install()
+        if args.setup_agent:
+            return loop.run_until_complete(
+                headless.run_setup_agent(args.jid, args.password_file, args.owner, args.harness, args.model))
+        if args.api:
+            method = args.api[0]
+            raw = args.api[1] if len(args.api) > 1 else None
+            return loop.run_until_complete(headless.run_api_call(sock, method, raw))
+        if args.mcp:
+            return loop.run_until_complete(run_mcp(sock))
+        return loop.run_until_complete(
+            headless.run_headless(sock, with_bridge=args.bridge, harness=args.harness,
+                                  model=args.model, workdir=args.workdir))
     _choose_renderer()
     try:
         import gi

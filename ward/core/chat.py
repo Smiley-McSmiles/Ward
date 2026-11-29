@@ -917,11 +917,11 @@ class ChatService(GObject.Object):
             raise RuntimeError(_("The reaction could not be sent"))
         await self._set_reactions(chat, msg.id, me, mine, now_ms())
 
-    def set_chat_state(self, chat: ChatItem, state: str) -> None:
-        """composing / paused / active from the composer (sent only on changes)."""
+    def set_chat_state(self, chat: ChatItem, state: str, force: bool = False) -> None:
+        """composing / paused / active from the composer (sent only on changes unless forced)."""
         if not self.core.settings["chats.send_typing"] or (chat.type == "groupchat" and not chat.joined):
             return
-        if self._sent_state.get(chat.id) == state:
+        if not force and self._sent_state.get(chat.id) == state:
             return
         self._sent_state[chat.id] = state
         session = self.core.sessions.get(chat.account_id)

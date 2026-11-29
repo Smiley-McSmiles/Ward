@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.1.0 (2026-11-29)
+
+Ward 1.1.0 adds optional headless, JSON API, stdio MCP server, and AI harness bridge capabilities alongside GUI bubble-wrapping and animation polish.
+
+### Headless Mode, MCP Server & AI Bridge
+
+- Add `--headless`, `--profile`, `--setup-agent`, `--api`, and `--mcp` CLI modes (`ward.headless`, `ward.api`, `ward.mcp`) so Ward's XMPP + OMEMO core runs without GTK and exposes messaging, attachment blocks, invites, and request approvals over a local Unix socket and stdio MCP.
+- Add `--bridge` (`ward.bridge`) with adapters for `agy` / `antigravity`, `opencode`, `claude`, `codex`, `openclaw`, and `hermes`, including `--harness`, `--model` (with aliases like `hydrogen`), `--workdir`, XEP-0085 `composing` typing keepalives, and duplicate-reply suppression.
+- Add admin/guest access control, `!help`/`!status`/`!harness`/`!model`/`!thinking`/`!invite`/`!accept`/`!deny`/`!new`/`!stop` chat commands, group-chat support, private guest tool-clearance requests, per-chat `0700` isolated workspaces, and guest MCP `chat_id` scoping.
+- Add `--systemd` and `--user` to install auto-restarting, filesystem-sandboxed (`ProtectSystem=strict`, `ProtectHome=read-only`, `ReadWritePaths`) systemd services.
+
+### Interface Fixes
+
+- Fix long incoming chat bubbles clipping past the right edge of the window by using a width-constrained vertical wrapper with opposite-side margins in `MessageRow`.
+- Replace `Gtk.Revealer` `SLIDE_UP` height-changing row animations with a layout-free CSS keyframe slide-up + fade-in (`@keyframes msg-enter`) so new messages animate smoothly without mid-scroll snapping.
+
 ## v1.0.9 (2026-11-29)
 
 - Fix chat image attachments intermittently rendering empty when `texture_async` finishes after `Gtk.Picture` leaves local scope, and fall back to the full image if a thumbnail fails to decode.
