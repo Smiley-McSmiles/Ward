@@ -177,7 +177,7 @@ Requires:       (libadwaita >= 1.4 or typelib-1_0-Adw-1)
 Requires:       python3-slixmpp >= 1.8
 Requires:       python3-markdown-it-py
 Requires:       python3-cryptography
-Recommends:     python3-pip
+Requires:       python3-pip
 Recommends:     (gtksourceview5 or typelib-1_0-GtkSource-5)
 Recommends:     (libsecret or typelib-1_0-Secret-1)
 Recommends:     (gnupg2 or gpg2)

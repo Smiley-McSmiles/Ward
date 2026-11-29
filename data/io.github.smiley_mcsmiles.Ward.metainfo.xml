@@ -77,6 +77,14 @@
     <keyword>Messenger</keyword>
   </keywords>
   <releases>
+    <release version="1.0.9" date="2026-11-29">
+      <description>
+        <ul>
+          <li>Fix chat image attachments intermittently rendering blank when decoded asynchronously</li>
+          <li>Require python3-pip in the RPM package and fix target verification in ward.extras</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.8" date="2026-11-28">
       <description>
         <ul>

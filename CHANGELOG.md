@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.0.9 (2026-11-29)
+
+- Fix chat image attachments intermittently rendering empty when `texture_async` finishes after `Gtk.Picture` leaves local scope, and fall back to the full image if a thumbnail fails to decode.
+- Require `python3-pip` in the RPM spec so fresh Fedora installs always have `pip` available for OMEMO setup, and include `--target` in `ward.extras.check()` verification.
+
 ## v1.0.8 (2026-11-28)
 
 Ward 1.0.8 fixes OMEMO encryption installation on Python 3.14 and 3.15+ (such as Fedora 45) in both `install.sh` and packaged installs (RPM, DEB, Arch) without requiring a C compiler or `libxeddsa` development headers.

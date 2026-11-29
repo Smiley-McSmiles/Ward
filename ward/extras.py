@@ -172,18 +172,22 @@ def install(packages: list[str], target: str | None = None, on_line=None, clean:
         raise InstallError("\n".join(tail) or "pip failed")
     if verify:
         activate()
-        check(packages)
+        check(packages, target=target)
 
 
-def check(packages: list[str]) -> None:
+def check(packages: list[str], target: str | None = None) -> None:
     """Import what was installed in a fresh interpreter, the way Ward will after its restart."""
     mods = [p.split("[")[0].split(">")[0].split("=")[0].replace("-", "_") for p in packages]
     mods += ["%s.etree" % m for m in mods if m in ("twomemo", "oldmemo")]
     code = "import ward.extras as e; e.activate(); " + "; ".join("import %s" % m for m in mods)
     if "omemo" in mods:     # what Ward itself loads, so a conflict with another library shows up here too
         code += "; import ward.core.omemo.service"
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join(
-        [os.path.dirname(os.path.dirname(os.path.abspath(__file__))), os.environ.get("PYTHONPATH", "")]))
+    py_path = [os.path.dirname(os.path.dirname(os.path.abspath(__file__)))]
+    if target:
+        py_path.append(target)
+    if os.environ.get("PYTHONPATH"):
+        py_path.append(os.environ["PYTHONPATH"])
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(py_path))
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=60)
     if r.returncode != 0:
         lines = r.stderr.strip().splitlines() or ["unknown error"]

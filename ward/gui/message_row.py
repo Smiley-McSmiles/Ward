@@ -77,6 +77,7 @@ class MessageRow(Gtk.Box):
         self._reply_text_lbl: Gtk.Label | None = None
         self._showing_failed = False
         self._showing_edited = False
+        self._att_pics: list[Gtk.Picture] = []
         self._hover_quick: tuple[str, ...] | None = None
         self._react_btn: Gtk.MenuButton | None = None
         # the content is wrapped so a newly sent or received message can slide up into its place
@@ -146,6 +147,7 @@ class MessageRow(Gtk.Box):
         self._reply_text_lbl = None
         self._showing_failed = False
         self._showing_edited = False
+        self._att_pics: list[Gtk.Picture] = []
 
     def unbind(self) -> None:
         if self.msg is not None:
@@ -633,26 +635,37 @@ class MessageRow(Gtk.Box):
             scale = min(320 / w, 280 / h, 1.0)
             pic.set_size_request(max(80, int(w * scale)), max(60, int(h * scale)))
             pic.add_css_class("attachment-image")
+            btn = Gtk.Button(css_classes=["flat"], halign=Gtk.Align.START)
+            btn.set_child(pic)
+            btn.set_tooltip_text(att.name)
+            btn.connect("clicked", lambda *_: self.view.open_attachment(m, att))
             if tex is None:
+                # Keep the Python Gtk.Picture wrapper alive while this row is bound to m; otherwise PyGObject
+                # drops the wrapper as soon as _attachment() returns and pic_ref() becomes None before _on_tex runs.
+                self._att_pics.append(pic)
                 row_ref = weakref.ref(self)
                 pic_ref = weakref.ref(pic)
+                fallback_path = att.local_path if thumb and att.local_path and att.local_path != thumb and os.path.exists(att.local_path) else ""
+                tried_fallback = False
 
                 def _on_tex(loaded) -> None:
+                    nonlocal tried_fallback
                     r = row_ref()
                     p = pic_ref()
-                    if r is None or p is None or loaded is None or getattr(r, "msg", None) is not m:
+                    if r is None or p is None or getattr(r, "msg", None) is not m:
                         return
                     if p.get_parent() is None:
+                        return
+                    if loaded is None:
+                        if fallback_path and not tried_fallback:
+                            tried_fallback = True
+                            widgets.texture_async(fallback_path, widgets.IMAGE_PIXELS, _on_tex)
                         return
                     p.set_paintable(loaded)
                     if getattr(r.view, "_stick", False) and (not att.width or not att.height):
                         r.view._queue_settle_bottom()
 
                 widgets.texture_async(img_path, widgets.IMAGE_PIXELS, _on_tex)
-            btn = Gtk.Button(css_classes=["flat"], halign=Gtk.Align.START)
-            btn.set_child(pic)
-            btn.set_tooltip_text(att.name)
-            btn.connect("clicked", lambda *_: self.view.open_attachment(m, att))
             return btn
         external_audio = att.is_audio and (att.mime == "audio/mpeg" or path.lower().endswith(".mp3"))
         if path and (att.is_audio or att.is_video) and not external_audio:
