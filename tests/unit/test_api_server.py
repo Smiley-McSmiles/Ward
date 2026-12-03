@@ -38,7 +38,7 @@ class ApiServerTests(unittest.TestCase):
     def test_unix_socket_roundtrip_and_wait_for_messages(self):
         chat = SimpleNamespace(
             id=1, account_id=1, jid="alice@example.org", type="chat", name="Alice",
-            unread=1, last_activity=1000, preview="hi", encryption="omemo",
+            unread=1, last_activity=1000, preview="hi", encryption="default", encryption_state="pq",
         )
         msg_in = SimpleNamespace(
             id=42, chat_id=1, timestamp=1000, direction=0, outgoing=False,
@@ -63,6 +63,8 @@ class ApiServerTests(unittest.TestCase):
         core = SimpleNamespace(
             accounts=SimpleNamespace(list=lambda: [acc]),
             sessions={1: SimpleNamespace(online=True, state="online")},
+            settings={"encryption.protocol": "pq"},
+            pq=SimpleNamespace(available=True),
             omemo=SimpleNamespace(available=True),
             pgp=None,
             chats=SimpleNamespace(
@@ -70,6 +72,12 @@ class ApiServerTests(unittest.TestCase):
                 find=lambda aid, jid: chat if jid == "alice@example.org" else None,
                 lists={},
             ),
+            requests=SimpleNamespace(items=lambda: [
+                SimpleNamespace(account_id=1, jid="carol@example.org", kind="message",
+                                text="hi", timestamp=999, encryption="omemo2"),
+                SimpleNamespace(account_id=1, jid="dave@example.org", kind="subscription",
+                                text="", timestamp=1000, encryption="pq"),
+            ]),
             messaging=messaging,
             files=SimpleNamespace(),
             db=SimpleNamespace(),
@@ -85,11 +93,20 @@ class ApiServerTests(unittest.TestCase):
                     self.assertEqual(mode, 0o600)
                     client = ApiClient(sock)
                     st = await client.call("status")
+                    self.assertTrue(st["pq"])
+                    self.assertEqual(st["preferred_protocol"], "pq")
                     self.assertTrue(st["omemo"])
                     self.assertEqual(st["unread_total"], 1)
 
                     chats = await client.call("list_chats")
                     self.assertEqual(chats["chats"][0]["jid"], "alice@example.org")
+                    self.assertEqual(chats["chats"][0]["encryption_state"], "pq")
+
+                    reqs = await client.call("list_requests")
+                    self.assertEqual(reqs["requests"][0]["encryption"], "omemo2")
+                    self.assertTrue(reqs["requests"][0]["pre_quantum"])
+                    self.assertEqual(reqs["requests"][1]["encryption"], "pq")
+                    self.assertFalse(reqs["requests"][1]["pre_quantum"])
 
                     sent = await client.call("send_message", {"chat_id": 1, "body": "On it!"})
                     self.assertEqual(sent_calls, [(1, "On it!")])

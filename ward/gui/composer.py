@@ -275,7 +275,7 @@ class Composer(Gtk.Box):
         state = chat.encryption_state
         if self.editing is not None:
             text = _("Edit message")
-        elif state in ("omemo", "omemo-legacy", "pgp"):
+        elif state in ("pq", "omemo", "omemo-legacy", "pgp"):
             text = _("Encrypted message")
         elif chat.type == "groupchat":
             text = _("Message %s") % (chat.name or chat.jid)

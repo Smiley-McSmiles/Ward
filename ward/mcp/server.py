@@ -21,7 +21,7 @@ MAX_IMAGE_BYTES = 4 * 1024 * 1024
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "ward_status",
-        "description": "Check Ward connection status, enabled XMPP accounts, OMEMO availability, and unread count.",
+        "description": "Check Ward connection status, enabled XMPP accounts, PQ / OMEMO / PGP availability, preferred protocol, and unread count.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -75,7 +75,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "send_message",
-        "description": "Send a text message (encrypted with OMEMO when enabled) to a chat_id or JID.",
+        "description": "Send a text message (encrypted with PQ by default, falling back to OMEMO 2 / OMEMO when enabled) to a chat_id or JID.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -90,7 +90,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "send_file",
-        "description": "Upload and send an image or file (encrypted over OMEMO when enabled) to a chat_id or JID.",
+        "description": "Upload and send an image or file (encrypted with PQ or OMEMO when enabled) to a chat_id or JID.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -127,7 +127,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "list_requests",
-        "description": "List pending contact subscription requests and room invites.",
+        "description": "List pending contact/message requests (including encryption protocol and pre-quantum warning flag) and room invites.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {

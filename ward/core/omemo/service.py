@@ -223,6 +223,19 @@ class OmemoService(GObject.Object):
     def ready(self, session) -> bool:
         return session.account.id in self.managers
 
+    def has_peer_devices(self, account_id: int, jid: str) -> bool:
+        """Synchronous check: True if this contact has known OMEMO devices."""
+        return bool(self._devices.get((account_id, util.bare(jid))))
+
+    def peer_protocol(self, account_id: int, jid: str) -> str:
+        """Return 'omemo2' or 'omemo' for known OMEMO devices of a peer, or '' if none."""
+        devs = self._devices.get((account_id, util.bare(jid)))
+        if not devs:
+            return ""
+        if any(NS2 in getattr(d, "namespaces", ()) for d in devs):
+            return "omemo2"
+        return "omemo"
+
     def drop_account(self, account_id: int) -> None:
         t = self._creating.pop(account_id, None)
         if t is not None:
@@ -705,8 +718,10 @@ class OmemoService(GObject.Object):
             return "omemo", ""     # optimistic until OMEMO is up; sending will tell
         if chat.encryption == "omemo2":
             forced = "omemo2"
-        elif chat.encryption in ("", "default", "omemo", "omemo-legacy"):
+        elif chat.encryption in ("omemo", "omemo-legacy"):
             forced = "omemo-legacy"
+        elif chat.encryption in ("", "default"):
+            forced = "omemo-legacy" if self.core.settings.get("encryption.protocol", "pq") == "omemo-legacy" else ""
         else:
             forced = ""
         if forced == "omemo-legacy" and not self.legacy_enabled:

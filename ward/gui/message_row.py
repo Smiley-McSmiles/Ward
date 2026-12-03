@@ -27,7 +27,7 @@ GROUP_WINDOW = 5 * 60 * 1000
 STATUS_ICON = {STATUS_PENDING: ("ward-clock-symbolic", "Sending"), STATUS_SENT: ("ward-check-symbolic", "Sent"),
                STATUS_DELIVERED: ("ward-check-double-symbolic", "Delivered"),
                STATUS_READ: ("ward-check-double-symbolic", "Read"), STATUS_FAILED: ("ward-error-symbolic", "Failed")}
-ENC_NAMES = {"omemo2": "OMEMO 2", "omemo": "OMEMO", "pgp": "OpenPGP"}
+ENC_NAMES = {"pq": "PQ", "omemo2": "OMEMO 2", "omemo": "OMEMO", "pgp": "OpenPGP"}
 _MIME_ICONS: dict[str, Gio.Icon | None] = {}
 
 
@@ -292,19 +292,20 @@ class MessageRow(Gtk.Box):
             self.row.remove_css_class("animate-enter")
             return
         # Keep the row at its full final height so GtkListView scrolls once without snapping,
-        # and play a GPU-only CSS slide-up + fade-in on the row.
+        # and play a GPU-only CSS slide-up + fade-in synchronously on Frame 0 (no 1-frame flash).
         if self._reveal_idle:
             GLib.source_remove(self._reveal_idle)
             self._reveal_idle = 0
         self.reveal.set_transition_type(Gtk.RevealerTransitionType.NONE)
         self.reveal.set_reveal_child(True)
         self.row.remove_css_class("animate-enter")
-        self._reveal_idle = GLib.idle_add(self._reveal_content)
+        self.row.add_css_class("animate-enter")
+        self._reveal_idle = GLib.timeout_add(420, self._reveal_content)
 
     def _reveal_content(self) -> bool:
         self._reveal_idle = 0
-        if hasattr(self, "row") and self.msg is not None:
-            self.row.add_css_class("animate-enter")
+        if hasattr(self, "row"):
+            self.row.remove_css_class("animate-enter")
         return False
 
     def _on_revealed(self, *_a) -> None:
@@ -649,8 +650,10 @@ class MessageRow(Gtk.Box):
                             tried_fallback = True
                             widgets.texture_async(fallback_path, widgets.IMAGE_PIXELS, _on_tex)
                         return
+                    if getattr(r.view, "_stick", False):
+                        r.view._layout_changing()
                     p.set_paintable(loaded)
-                    if getattr(r.view, "_stick", False) and (not att.width or not att.height):
+                    if getattr(r.view, "_stick", False):
                         r.view._queue_settle_bottom()
 
                 widgets.texture_async(img_path, widgets.IMAGE_PIXELS, _on_tex)

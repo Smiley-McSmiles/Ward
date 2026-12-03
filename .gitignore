@@ -11,3 +11,6 @@ __pycache__/
 /vendor/
 po/*.mo
 tests/screenshots/
+rust/ward_pq/target/
+rust/ward_pq/vendor/
+rust/ward_pq/.cargo/

@@ -214,7 +214,7 @@ class ChatItem(Item):
     preview = _prop(str)
     preview_sender = _prop(str)
     typing = _prop(str)                  # "Alex" or "Alex, Sam" while typing
-    encryption = _prop(str, "default")   # the chat's override: default | omemo | omemo2 | omemo-legacy | pgp | off
+    encryption = _prop(str, "default")   # the chat's override: default | pq | omemo | omemo2 | omemo-legacy | pgp | off
     notify = _prop(str, "default")
     folder = _prop(str)
     avatar = _prop(str)
@@ -227,7 +227,7 @@ class ChatItem(Item):
     our_role = _prop(str)
     our_affiliation = _prop(str)
     encryptable = _prop(bool)            # groups: members-only and non-anonymous
-    encryption_state = _prop(str)        # what will actually happen: omemo | omemo-legacy | pgp | plain | blocked
+    encryption_state = _prop(str)        # what will actually happen: pq | omemo | omemo-legacy | pgp | plain | blocked
     encryption_reason = _prop(str)       # why, in plain words, when it is not the expected encryption
     new_devices = _prop(int)             # undecided OMEMO devices of this contact (banner)
 
@@ -313,7 +313,7 @@ class MessageItem(Item):
     body = _prop(str)
     is_markdown = _prop(bool)
     kind = _prop(str, "text")            # text | me | file | status | system
-    encryption = _prop(str)              # '' | omemo | omemo2 | pgp
+    encryption = _prop(str)              # '' | pq | omemo | omemo2 | pgp
     sender_device = _prop("int64")
     trust = _prop(str)                   # verified | trusted | undecided | distrusted | '' (at receipt)
     edited = _prop(bool)
@@ -408,7 +408,7 @@ class DeviceItem(Item):
     versions = _prop(str)                # "OMEMO 2, legacy"
     first_seen = _prop("int64")
     last_used = _prop("int64")
-    kind = _prop(str, "omemo")           # omemo | pgp
+    kind = _prop(str, "omemo")           # omemo | pq | pgp
 
     def __init__(self, **kw):
         super().__init__()

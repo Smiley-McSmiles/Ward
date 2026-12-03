@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Smiley-McSmiles/Ward/releases"><img src="https://img.shields.io/badge/version-1.1.0-blue.svg?style=flat-square" alt="Version 1.1.0"></a>
+  <a href="https://github.com/Smiley-McSmiles/Ward/releases"><img src="https://img.shields.io/badge/version-1.1.1-blue.svg?style=flat-square" alt="Version 1.1.1"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg?style=flat-square" alt="MIT License"></a>
   <a href="https://python.org"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg?style=flat-square" alt="Python 3.11+"></a>
   <a href="https://gtk.org"><img src="https://img.shields.io/badge/toolkit-GTK4%20%7C%20Libadwaita-red.svg?style=flat-square" alt="GTK4 Libadwaita"></a>
@@ -16,8 +16,8 @@
 
 <p align="center"><strong>Private messaging on the open XMPP network, for Linux and the BSDs.</strong></p>
 
-Ward is a modern XMPP (Jabber) client built with GTK 4 and libadwaita. Chats are end-to-end encrypted with OMEMO
-by default, messages are written in Markdown, and it works with Conversations, Monal, Dino, Gajim and every other
+Ward is a modern XMPP (Jabber) client built with GTK 4 and libadwaita. Chats are end-to-end encrypted with PQ
+(PQXDH + SPQR) by default (with OMEMO 2 and legacy OMEMO fallback), messages are written in Markdown, and it works with Conversations, Monal, Dino, Gajim and every other
 XMPP app, on any server, including your own. It aims to replace Gajim without losing anything Gajim users rely on.
 
 ![An encrypted chat in Ward](docs/screenshots/chat.png)
@@ -31,10 +31,14 @@ XMPP app, on any server, including your own. It aims to replace Gajim without lo
 
 ## Features
 
-- **Encrypted by default.** OMEMO 2 (with Stanza Content Encryption) and legacy OMEMO side by side, so you can talk
-  to today's apps and tomorrow's. Blind trust before verification or manual trust, fingerprints in the format
-  Conversations and Gajim show, QR codes and verification links, new-device banners, a lock and trust state on every
-  message, and trust export to move to a new computer. Encrypted groups for members-only rooms.
+- **Encrypted by default.** **PQ** (`urn:ward:pq:0` PQXDH with ML-KEM-1024 + X25519 + Ed25519 and Sparse
+  Post-Quantum Ratchet via a native Rust backend) is the default primary protocol, falling back cleanly to **OMEMO 2**
+  (with Stanza Content Encryption) and legacy **OMEMO** when talking to peers without PQ support — with a pre-quantum
+  encryption warning popup when new OMEMO/OMEMO 2 chats or requests start, plus a **Preferred encryption protocol**
+  setting in Preferences > Encryption.
+  Blind trust before verification or manual trust, fingerprints in the format Conversations and Gajim show, QR codes and
+  verification links, new-device banners, a lock and trust state on every message, and trust export to move to a new
+  computer. Encrypted groups for members-only rooms.
 - **OpenPGP, optional.** XEP-0373/0374 for chats with Gajim's OpenPGP users. Ward shares the GnuPG keyring that
   [GPGMan](https://github.com/Smiley-McSmiles/GPGMan) manages: pick a key you made there, or import a key file
   GPGMan exported.
@@ -68,11 +72,11 @@ and libadwaita 1.4+**. Download from the [releases page](https://github.com/smil
 
 | System | How |
 | --- | --- |
-| Any Linux with Flatpak | `flatpak install --user ward-1.1.0.flatpak` (everything included) |
-| Any Linux from 2024 on (glibc 2.39+) | `chmod +x ward-1.1.0-x86_64.AppImage`, then run it (everything included) |
-| Debian 13+, Ubuntu 24.04+, Mint 22+, Pop!_OS | `sudo apt install ./ward_1.1.0_all.deb` |
-| Fedora 40+, RHEL 10, openSUSE | `sudo dnf install ./ward-1.1.0-1.noarch.rpm` (`zypper install` on openSUSE) |
-| Arch, Manjaro, EndeavourOS | `sudo pacman -U ward-1.1.0-1-any.pkg.tar.xz`, or the PKGBUILD from `recipes.tar.gz` |
+| Any Linux with Flatpak | `flatpak install --user ward-1.1.1.flatpak` (everything included) |
+| Any Linux from 2024 on (glibc 2.39+) | `chmod +x ward-1.1.1-x86_64.AppImage`, then run it (everything included) |
+| Debian 13+, Ubuntu 24.04+, Mint 22+, Pop!_OS | `sudo apt install ./ward_1.1.1_amd64.deb` |
+| Fedora 40+, RHEL 10, openSUSE | `sudo dnf install ./ward-1.1.1-1.x86_64.rpm` (`zypper install` on openSUSE) |
+| Arch, Manjaro, EndeavourOS | `sudo pacman -U ward-1.1.1-1-x86_64.pkg.tar.xz`, or the PKGBUILD from `recipes.tar.gz` |
 | Void | `xbps-install -R . ward` from a `./package.sh void` build, or the template in the recipes |
 | Alpine, postmarketOS | the APKBUILD in the recipes (`abuild -r`) |
 | Gentoo | the ebuild in the recipes, in a local overlay |
@@ -97,6 +101,10 @@ sudo ./install.sh --uninstall      # your chats and settings in ~/.config/ward a
 `ward --check` prints the same report from an installed Ward.
 
 ### Encryption libraries
+
+Ward's post-quantum backend (`rust/ward_pq`, compiled into `libward_pq.so`) is built into every release package
+(AppImage, Flatpak, `.deb`, `.rpm`, `.pkg.tar.xz`). When installing from the source tarball without a prebuilt library,
+`install.sh` compiles it with Cargo/Rust (`rust/ward_pq` vendors its permissive crates inside the release tarball).
 
 The OMEMO libraries ([python-omemo](https://github.com/Syndace/python-omemo), twomemo, oldmemo, x3dh, doubleratchet
 and xeddsa) are not in most distributions or in the BSD ports trees yet. The AppImage and the Flatpak include them,

@@ -52,12 +52,13 @@ include = ["ward*"]
 [tool.setuptools.package-data]
 "ward.core.storage" = ["migrations/*.sql"]
 "ward.core.markup" = ["*.json"]
+"ward.core.pq" = ["*.so", "*.dylib"]
 "ward.gui" = ["style.css", "icons/hicolor/scalable/actions/*.svg"]
 
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-extend-exclude = ["build", "dist", "vendor"]
+extend-exclude = ["build", "dist", "vendor", "rust/ward_pq/target", "rust/ward_pq/vendor"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "B", "I", "UP", "SIM", "RUF"]

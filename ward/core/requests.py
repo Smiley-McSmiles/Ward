@@ -20,6 +20,7 @@ class RequestItem(Item):
     text = _prop(str)
     timestamp = _prop("int64")
     chat_id = _prop(int)
+    encryption = _prop(str)
 
     def __init__(self, **kw):
         super().__init__()
@@ -51,18 +52,21 @@ class Requests(GObject.Object):
         for row in rows:
             try:
                 for d in json.loads(row["value"]):
-                    self.store.append(RequestItem(**d))
+                    if isinstance(d, dict):
+                        d.setdefault("encryption", "")
+                        self.store.append(RequestItem(**d))
             except (ValueError, TypeError):
                 continue
 
     async def _save(self, account_id: int) -> None:
         data = [{"account_id": r.account_id, "jid": r.jid, "kind": r.kind, "text": r.text,
-                 "timestamp": r.timestamp, "chat_id": r.chat_id} for r in self.items() if r.account_id == account_id]
+                 "timestamp": r.timestamp, "chat_id": r.chat_id, "encryption": r.encryption}
+                for r in self.items() if r.account_id == account_id]
         await self.core.db.kv_set("requests:%d" % account_id, json.dumps(data))
         self.emit("changed")
 
     async def add_request(self, account, jid: str, text: str = "", kind: str = "subscription",
-                          chat_id: int = 0) -> RequestItem:
+                          chat_id: int = 0, encryption: str = "") -> RequestItem:
         r = self.find(account.id, jid)
         if r is not None:
             if kind == "subscription" and r.kind == "message":
@@ -71,9 +75,11 @@ class Requests(GObject.Object):
                 r.text = text
             if chat_id:
                 r.chat_id = chat_id
+            if encryption:
+                r.encryption = encryption
         else:
             r = RequestItem(account_id=account.id, jid=util.bare(jid), kind=kind, text=text,
-                            timestamp=int(time.time() * 1000), chat_id=chat_id)
+                            timestamp=int(time.time() * 1000), chat_id=chat_id, encryption=encryption)
             self.store.insert(0, r)
         await self._save(account.id)
         return r

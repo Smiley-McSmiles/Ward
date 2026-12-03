@@ -817,6 +817,28 @@ class GuiPerfFixesTests(unittest.TestCase):
         self.assertNotEqual(view._settle_idle, 0)
         _pump_idle()
         self.assertEqual(view._settle_idle, 0)
+
+        # Layout/measurement jitter right after upper growth must NOT clear _stick, and must re-settle to bottom
+        view.vadj.set_value(650.0)
+        self.assertTrue(view._stick)
+        self.assertEqual(view._unstick_source, 0)
+        _pump_idle()
+        self.assertEqual(view.vadj.get_value(), 720.0)
+
+        # scroll_to_bottom must update vadj BEFORE calling list.scroll_to so GTK doesn't cancel the pending anchor
+        order: list[str] = []
+        orig_set_vadj = view._set_vadj
+        view._set_vadj = lambda t: (order.append("vadj"), orig_set_vadj(t))
+        view.list.scroll_to = lambda pos, *_a: order.append(f"scroll_to:{pos}")
+        view.vadj.set_upper(1200.0)
+        order.clear()
+        view.scroll_to_bottom()
+        self.assertEqual(order, ["vadj", "scroll_to:5"])
+
+        # Explicit upward wheel scroll immediately unsticks once away from bottom
+        view._on_user_wheel(None, 0.0, -1.0)
+        view.vadj.set_value(400.0)
+        self.assertFalse(view._stick)
         view.show_chat(None)
 
 

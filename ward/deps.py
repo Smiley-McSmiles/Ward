@@ -226,6 +226,15 @@ def legacy_omemo_available() -> bool:
     return omemo_available() and _imports("oldmemo", "oldmemo.etree")
 
 
+def pq_available() -> bool:
+    try:
+        from .core.pq import ffi
+
+        return ffi.available()
+    except Exception:
+        return False
+
+
 @cache
 def have(name: str) -> bool:
     """Optional Python modules and typelibs by short name."""
@@ -285,9 +294,19 @@ def features() -> list[Feature]:
     so nothing on the startup path asks for all of them (see missing_required)."""
     from .core.pgp import gnupg
 
+    from .core.pq import ffi
+
     gpg = gnupg.find_gpg()
+    pq_ok = ffi.available()
+    pq_ver = ""
+    if pq_ok:
+        try:
+            pq_ver = ffi.ward_pq_version()
+        except Exception:
+            pq_ver = ""
     return [
         *_required_features(details=True),
+        Feature("pq", N_("Ward PQ encryption (PQXDH + SPQR)"), pq_ok, pq_ver, ()),
         Feature("omemo", N_("OMEMO 2 encryption (python-omemo, twomemo)"),
                 omemo_available() and _imports("twomemo.etree"), "", ("omemo",)),
         Feature("oldmemo", N_("Legacy OMEMO 0.3 for today's apps (oldmemo, AGPL-3.0)"),

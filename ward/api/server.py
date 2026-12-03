@@ -60,6 +60,7 @@ def _serialize_chat(c) -> dict[str, Any]:
         "last_activity": c.last_activity,
         "preview": c.preview,
         "encryption": c.encryption,
+        "encryption_state": getattr(c, "encryption_state", ""),
     }
 
 
@@ -137,8 +138,15 @@ class ApiHandler:
                     "online": bool(sess and sess.online),
                     "state": sess.state if sess else "offline",
                 })
+            pref_proto = "pq"
+            settings = getattr(self.core, "settings", None)
+            if settings is not None:
+                with contextlib.suppress(KeyError, TypeError):
+                    pref_proto = str(settings["encryption.protocol"] or "pq")
             return {
                 "version": __version__,
+                "pq": bool(getattr(self.core, "pq", None) and self.core.pq.available),
+                "preferred_protocol": pref_proto,
                 "omemo": bool(self.core.omemo and self.core.omemo.available),
                 "pgp": bool(self.core.pgp and self.core.pgp.available),
                 "accounts": accounts,
@@ -253,16 +261,18 @@ class ApiHandler:
             return {"ok": True}
 
         if method == "list_requests":
-            reqs = [
-                {
+            reqs = []
+            for r in self.core.requests.items():
+                enc = str(getattr(r, "encryption", "") or "")
+                reqs.append({
                     "account_id": r.account_id,
                     "jid": r.jid,
                     "kind": r.kind,
                     "text": r.text,
                     "timestamp": r.timestamp,
-                }
-                for r in self.core.requests.items()
-            ]
+                    "encryption": enc,
+                    "pre_quantum": enc in ("omemo", "omemo2"),
+                })
             room_invites = self.bridge.pending_room_invites() if self.bridge is not None else []
             return {"requests": reqs, "room_invites": room_invites}
 

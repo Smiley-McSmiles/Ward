@@ -39,6 +39,11 @@ jobs:
         slixmpp: [distribution, latest]
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and test Ward PQ Rust backend
+        run: |
+          cargo test --manifest-path rust/ward_pq/Cargo.toml --locked
+          cargo build --release --manifest-path rust/ward_pq/Cargo.toml --locked
       - name: Dependencies, Prosody and Xvfb
         run: |
           sudo apt-get update
@@ -152,13 +157,15 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y rpm
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y rpm gcc libc6-dev
       - run: ./package.sh
       - name: Install the .deb and start it
         run: |
-          sudo apt-get install -y ./dist/ward_*_all.deb
+          sudo apt-get install -y ./dist/ward_*.deb
           ward --version
-          ward --check
+          ward --check | tee check.txt
+          grep -F "[ok ] Ward PQ encryption" check.txt
       - uses: actions/upload-artifact@v4
         with:
           name: packages
@@ -169,10 +176,11 @@ jobs:
     runs-on: ubuntu-24.04      # the oldest system with GTK 4.12 and libadwaita 1.4: its glibc is the AppImage's floor
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: What the image bundles
         run: |
           sudo apt-get update
-          sudo apt-get install -y patchelf squashfs-tools python3-pip python3-gi python3-gi-cairo python3-gst-1.0 \
+          sudo apt-get install -y gcc libc6-dev patchelf squashfs-tools python3-pip python3-gi python3-gi-cairo python3-gst-1.0 \
             gir1.2-girepository-2.0 gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-gtksource-5 gir1.2-secret-1 \
             gir1.2-spelling-1 libspelling-1-1 libenchant-2-2 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 \
             gir1.2-gst-plugins-bad-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
@@ -185,6 +193,7 @@ jobs:
           dist/ward-*-x86_64.AppImage --version
           dist/ward-*-x86_64.AppImage --check | tee check.txt
           grep -F "Package manager: AppImage" check.txt
+          grep -F "[ok ] Ward PQ encryption" check.txt
           grep -F "[ok ] OMEMO 2 encryption" check.txt
           grep -F "[ok ] Audio and video calls" check.txt
           appimage=$(ls dist/ward-*-x86_64.AppImage | head -1)

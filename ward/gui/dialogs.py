@@ -671,8 +671,8 @@ class MessageDetails(BaseDialog):
         dt = GLib.DateTime.new_from_unix_local(m.timestamp // 1000)
         add(_("Sent") if m.outgoing else _("Received"), dt.format("%c") if dt else "")
         add(_("From"), m.sender_jid or m.sender)
-        enc = {"omemo2": "OMEMO 2", "omemo": _("OMEMO (legacy)"), "pgp": "OpenPGP"}.get(m.encryption,
-                                                                                     _("Not encrypted"))
+        enc = {"pq": "Ward PQ (PQXDH+SPQR)", "omemo2": "OMEMO 2", "omemo": _("OMEMO (legacy)"),
+               "pgp": "OpenPGP"}.get(m.encryption, _("Not encrypted"))
         add(_("Encryption"), enc)
         if m.sender_device:
             add(_("Device"), str(m.sender_device))
@@ -792,6 +792,11 @@ class RequestsDialog(BaseDialog):
                 continue
             sub = req.text or (_("Wants to share status with you") if req.kind == "subscription"
                                else _("Sent you a message"))
+            enc = getattr(req, "encryption", "")
+            if enc == "omemo2":
+                sub += _(" · OMEMO 2 (pre-quantum)")
+            elif enc == "omemo":
+                sub += _(" · OMEMO (pre-quantum)")
             row = Adw.ActionRow(title=req.jid, subtitle=widgets.escape(sub))
             row.add_prefix(widgets.RowAvatar(36, req.jid))
             if req.chat_id:

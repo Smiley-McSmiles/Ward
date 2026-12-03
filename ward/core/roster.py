@@ -521,8 +521,59 @@ class RosterService(GObject.Object):
                 return
             await self.core.requests.add_request(acc, bare, el.findtext("{%s}status" % NS_CLIENT) or "")
             self.emit("subscription", acc, bare, ptype)
+            await self._check_request_encryption(session, acc, bare)
         else:
             self.emit("subscription", acc, bare, ptype)
+
+    @staticmethod
+    def _omemo_peer_protocol(omemo, account_id: int, bare: str) -> str:
+        if omemo is None or not getattr(omemo, "available", False):
+            return ""
+        fn = getattr(omemo, "peer_protocol", None)
+        if callable(fn):
+            return fn(account_id, bare)
+        has_fn = getattr(omemo, "has_peer_devices", None)
+        if callable(has_fn) and has_fn(account_id, bare):
+            return "omemo"
+        devs = getattr(omemo, "_devices", None)
+        if isinstance(devs, dict) and devs.get((account_id, bare)):
+            return "omemo"
+        return ""
+
+    async def _check_request_encryption(self, session, acc, bare: str) -> None:
+        pq = getattr(self.core, "pq", None)
+        if pq is not None and pq.available and pq.has_peer_devices(acc.id, bare):
+            return
+        omemo = getattr(self.core, "omemo", None)
+        proto = self._omemo_peer_protocol(omemo, acc.id, bare)
+        if proto in ("omemo", "omemo2"):
+            if self.core.requests.find(acc.id, bare) is not None:
+                await self.core.requests.add_request(acc, bare, encryption=proto)
+            self.core.notify_pre_quantum(acc.id, bare, proto)
+            return
+        if session is not None and getattr(session, "online", False):
+            task = aio.spawn(self._probe_request_encryption(session, acc, bare))
+            if hasattr(self.core, "_track"):
+                self.core._track(task)
+
+    async def _probe_request_encryption(self, session, acc, bare: str) -> None:
+        pq = getattr(self.core, "pq", None)
+        if pq is not None and pq.available:
+            with contextlib.suppress(Exception):
+                await pq.refresh_devices(session, bare)
+            if pq.has_peer_devices(acc.id, bare):
+                return
+        omemo = getattr(self.core, "omemo", None)
+        if omemo is None or not getattr(omemo, "available", False):
+            return
+        with contextlib.suppress(Exception):
+            await omemo.refresh(session, bare)
+            await omemo.review(session, bare)
+        proto = self._omemo_peer_protocol(omemo, acc.id, bare)
+        if proto in ("omemo", "omemo2"):
+            if self.core.requests.find(acc.id, bare) is not None:
+                await self.core.requests.add_request(acc, bare, encryption=proto)
+            self.core.notify_pre_quantum(acc.id, bare, proto)
 
     def send_initial_presence(self, session) -> None:
         acc = session.account

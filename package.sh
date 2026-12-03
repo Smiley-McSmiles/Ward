@@ -48,10 +48,10 @@ SRCNAME=$NAME-$VERSION
 URL=https://github.com/smiley-mcsmiles/ward
 DESC="XMPP client for GTK 4 and libadwaita, encrypted by default"
 MAINT="Ward contributors <ward@users.noreply.github.com>"
-LONGDESC="Ward is a modern XMPP (Jabber) messenger. Chats are end-to-end encrypted with OMEMO by default; OpenPGP
-shares its keys with GPGMan. Markdown messages, groups and channels with moderation, replies, reactions,
-edits, files, several accounts, message requests, full-text search, server administration and an adaptive
-interface for desktops and phones."
+LONGDESC="Ward is a modern XMPP (Jabber) messenger. Chats are end-to-end encrypted with Ward PQ (PQXDH + SPQR) or OMEMO
+by default; OpenPGP shares its keys with GPGMan. Markdown messages, groups and channels with moderation, replies,
+reactions, edits, files, several accounts, message requests, full-text search, server administration and an
+adaptive interface for desktops and phones."
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok() { printf '\033[1;32m[done]\033[0m %s\n' "$*"; }
@@ -60,15 +60,59 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # A package that cannot be built on this machine (tool missing) exits 3: "skipped", not "failed".
 skip() { warn "$*"; exit 3; }
 
-SRC_ITEMS=(ward data packaging po tools tests install.sh package.sh README.md ROADMAP.md LICENSE LICENSES
+SRC_ITEMS=(ward data packaging po tools tests rust install.sh package.sh README.md ROADMAP.md LICENSE LICENSES
            THIRD_PARTY_NOTICES.md pyproject.toml)
+
+find_cargo() {
+    local c
+    for c in cargo "${HOME:-}/.cargo/bin/cargo" /usr/local/cargo/bin/cargo; do
+        [ -n "$c" ] || continue
+        case "$c" in
+            /*) [ -x "$c" ] && { echo "$c"; return 0; } ;;
+            *) have "$c" && { command -v "$c"; return 0; } ;;
+        esac
+    done
+    return 1
+}
+
+rustc_ok() {
+    local cargo_bin=$1 rustc_bin ver
+    rustc_bin="$(dirname "$cargo_bin")/rustc"
+    [ -x "$rustc_bin" ] || rustc_bin=$(command -v rustc 2>/dev/null || true)
+    [ -n "$rustc_bin" ] && [ -x "$rustc_bin" ] || return 1
+    ver=$("$rustc_bin" --version | awk '{split($2,a,"."); printf "%d%02d", a[1], a[2]}')
+    [ "${ver:-0}" -ge 188 ]
+}
+
+ensure_pq_vendor() {
+    local vdir=$BUILD/cargo-vendor stamp=$BUILD/cargo-vendor/.stamp cargo_bin
+    if [ -f "$stamp" ] && [ "$stamp" -nt "$ROOT/rust/ward_pq/Cargo.lock" ] && [ -d "$vdir" ]; then
+        return 0
+    fi
+    cargo_bin=$(find_cargo) || return 1
+    rm -rf "$vdir"
+    mkdir -p "$vdir"
+    "$cargo_bin" vendor --locked --manifest-path "$ROOT/rust/ward_pq/Cargo.toml" "$vdir" >/dev/null
+    touch "$stamp"
+}
+
+build_pq_host() {
+    [ -f "$ROOT/rust/ward_pq/Cargo.toml" ] || return 0
+    local cargo_bin offline=()
+    cargo_bin=$(find_cargo) || skip "cargo not found (needed to build rust/ward_pq)"
+    rustc_ok "$cargo_bin" || skip "rustc >= 1.88 required to build rust/ward_pq"
+    if [ -f "$ROOT/rust/ward_pq/.cargo/config.toml" ] || [ -d "$ROOT/rust/ward_pq/vendor" ]; then
+        offline=(--offline)
+    fi
+    "$cargo_bin" build --release --locked "${offline[@]}" --manifest-path "$ROOT/rust/ward_pq/Cargo.toml"
+}
 
 stage() {  # stage <destdir> <prefix> [install.sh options...]
     local dest=$1 prefix=$2
     shift 2
     rm -rf "$dest"
     mkdir -p "$dest"
-    DESTDIR=$dest "$ROOT/install.sh" --prefix "$prefix" --no-post "$@" >/dev/null
+    WARD_REQUIRE_PQ=${WARD_REQUIRE_PQ:-1} DESTDIR=$dest "$ROOT/install.sh" --prefix "$prefix" --no-post "$@" >/dev/null
     find "$dest" -name '*.pyc' -delete
     find "$dest" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
 }
@@ -105,8 +149,19 @@ build_tar() {
     rm -rf "$t"
     mkdir -p "$t"
     for i in "${SRC_ITEMS[@]}"; do [ -e "$i" ] && cp -R "$i" "$t/"; done
-    rm -rf "$t/tests/screenshots"
+    rm -rf "$t/tests/screenshots" "$t/rust/ward_pq/target" "$t/rust/ward_pq/vendor" "$t/rust/ward_pq/.cargo"
     find "$t" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
+    if [ -f "$t/rust/ward_pq/Cargo.toml" ]; then
+        if ensure_pq_vendor; then
+            cp -R "$BUILD/cargo-vendor" "$t/rust/ward_pq/vendor"
+            rm -f "$t/rust/ward_pq/vendor/.stamp"
+            mkdir -p "$t/rust/ward_pq/.cargo"
+            printf '[source.crates-io]\nreplace-with = "vendored-sources"\n\n[source.vendored-sources]\ndirectory = "vendor"\n' \
+                > "$t/rust/ward_pq/.cargo/config.toml"
+        else
+            warn "cargo not found; tarball built without vendored Rust crates"
+        fi
+    fi
     chmod -R u+rwX,go+rX,go-w "$t"
     chmod 755 "$t/install.sh" "$t/package.sh"
     tar -C "$BUILD" -czf "$DIST/$SRCNAME.tar.gz" "$SRCNAME"
@@ -114,14 +169,26 @@ build_tar() {
 }
 
 # ---------------------------------------------------------------------------------------------- Debian
-DEB_DEPENDS="python3 (>= 3.11), python3-gi, gir1.2-gtk-4.0 (>= 4.12), gir1.2-adw-1 (>= 1.4), python3-slixmpp (>= 1.8), python3-markdown-it, python3-cryptography"
+DEB_DEPENDS="libc6 (>= 2.39), python3 (>= 3.11), python3-gi, gir1.2-gtk-4.0 (>= 4.12), gir1.2-adw-1 (>= 1.4), python3-slixmpp (>= 1.8), python3-markdown-it, python3-cryptography"
 DEB_RECOMMENDS="python3-pip, gir1.2-gtksource-5, gir1.2-secret-1, gnupg, python3-pil, python3-linkify-it, python3-mdit-py-plugins, libgtk-4-media-gstreamer, gstreamer1.0-gl, desktop-file-utils, gstreamer1.0-plugins-bad, gir1.2-gst-plugins-bad-1.0, gir1.2-gst-plugins-base-1.0, gstreamer1.0-nice, gstreamer1.0-plugins-good"
 DEB_SUGGESTS="gir1.2-spelling-1, zbar-tools, gstreamer1.0-gtk4"
 
+deb_arch() {
+    if have dpkg; then dpkg --print-architecture; return; fi
+    case "$(uname -m)" in
+        x86_64|amd64) echo amd64 ;;
+        aarch64|arm64) echo arm64 ;;
+        *) uname -m ;;
+    esac
+}
+
 build_deb() {
     have python3 || skip "python3 not found, cannot build the deb"
-    log "deb"
-    local root=$BUILD/deb/${NAME}_$VERSION
+    build_pq_host
+    local debarch
+    debarch=$(deb_arch)
+    log "deb ($debarch)"
+    local root=$BUILD/deb/${NAME}_${VERSION}_$debarch
     stage "$root" /usr
     mkdir -p "$root/DEBIAN" "$root/usr/share/doc/$NAME"
     cp LICENSE "$root/usr/share/doc/$NAME/copyright"
@@ -133,7 +200,7 @@ build_deb() {
         echo "Version: $DEBVER"
         echo "Section: net"
         echo "Priority: optional"
-        echo "Architecture: all"
+        echo "Architecture: $debarch"
         echo "Installed-Size: $size"
         echo "Depends: $DEB_DEPENDS"
         echo "Recommends: $DEB_RECOMMENDS"
@@ -150,8 +217,8 @@ build_deb() {
     printf '#!/bin/sh\nset -e\nif [ "$1" = remove ] || [ "$1" = purge ]; then\n%s\nfi\nexit 0\n' "$POSTRM_COMMON" > "$root/DEBIAN/postrm"
     chmod 755 "$root/DEBIAN/postinst" "$root/DEBIAN/postrm"
     mkdir -p "$DIST"
-    python3 "$ROOT/packaging/mkdeb.py" "$root" "$DIST/${NAME}_${DEBVER}_all.deb"
-    log "  -> dist/${NAME}_${DEBVER}_all.deb"
+    python3 "$ROOT/packaging/mkdeb.py" "$root" "$DIST/${NAME}_${DEBVER}_${debarch}.deb"
+    log "  -> dist/${NAME}_${DEBVER}_${debarch}.deb"
 }
 
 # ---------------------------------------------------------------------------------------------- RPM
@@ -161,6 +228,7 @@ recipe_rpm() {
 # Keep real file mtimes: clamping them to the changelog date makes Python trust stale bytecode after upgrades
 %global clamp_mtime_to_source_date_epoch 0
 %global source_date_epoch_from_changelog 0
+%global debug_package %{nil}
 
 Name:           $NAME
 Version:        $DEBVER
@@ -169,7 +237,9 @@ Summary:        $DESC
 License:        MIT
 URL:            $URL
 Source0:        $SRCNAME.tar.gz
-BuildArch:      noarch
+BuildRequires:  cargo
+BuildRequires:  rust
+BuildRequires:  gcc
 Requires:       python3 >= 3.11
 Requires:       python3-gobject
 Requires:       (gtk4 >= 4.12 or typelib-1_0-Gtk-4_0)
@@ -201,9 +271,10 @@ encrypted message is written.
 %autosetup -n $SRCNAME
 
 %build
+(cd rust/ward_pq && cargo build --release --offline --locked)
 
 %install
-DESTDIR=%{buildroot} ./install.sh --prefix /usr --mandir %{_mandir}/man1 --no-post
+WARD_REQUIRE_PQ=1 DESTDIR=%{buildroot} ./install.sh --prefix /usr --mandir %{_mandir}/man1 --no-post
 find %{buildroot} -name __pycache__ -type d -prune -exec rm -rf {} +
 
 %post
@@ -249,8 +320,14 @@ build_rpm() {
         echo "rpmbuild failed (full log: $top/rpmbuild.log)" >&2
         exit 1
     fi
-    cp "$top"/RPMS/*/*.rpm "$DIST/"
-    log "  -> dist/$(cd "$DIST" && ls -- *"$DEBVER"*.rpm)"
+    for f in "$top"/RPMS/*/*.rpm; do
+        [ -f "$f" ] || continue
+        case "$f" in
+            *-debuginfo-*|*-debugsource-*) continue ;;
+        esac
+        cp "$f" "$DIST/"
+    done
+    log "  -> dist/$(cd "$DIST" && ls -- "$NAME-$DEBVER"-1.*.rpm | tr '\n' ' ' | sed 's/ $//')"
 }
 
 # ---------------------------------------------------------------------------------------------- Arch
@@ -268,17 +345,23 @@ recipe_arch() {
         echo "pkgver=$PLAINVER"
         echo "pkgrel=1"
         echo "pkgdesc=\"$DESC\""
-        echo "arch=('any')"
+        echo "arch=('x86_64' 'aarch64')"
         echo "url=\"$URL\""
         echo "license=('MIT')"
         printf "depends=("; printf "'%s' " "${ARCH_DEPENDS[@]}"; echo ")"
+        echo "makedepends=('cargo' 'rust')"
         printf "optdepends=("; printf "'%s'\n            " "${ARCH_OPTDEPENDS[@]}"; echo ")"
         echo "source=(\"$SRCNAME.tar.gz::$URL/releases/download/v$VERSION/$SRCNAME.tar.gz\")"
         echo "sha256sums=('SKIP')"
         echo
+        echo "build() {"
+        echo "  cd \"\$srcdir/$SRCNAME/rust/ward_pq\""
+        echo "  cargo build --release --offline --locked"
+        echo "}"
+        echo
         echo "package() {"
         echo "  cd \"\$srcdir/$SRCNAME\""
-        echo "  DESTDIR=\"\$pkgdir\" ./install.sh --prefix /usr --no-post"
+        echo "  WARD_REQUIRE_PQ=1 DESTDIR=\"\$pkgdir\" ./install.sh --prefix /usr --no-post"
         echo "  install -Dm644 LICENSE \"\$pkgdir/usr/share/licenses/\$pkgname/LICENSE\""
         echo "}"
     } > "$DIST/recipes/arch/PKGBUILD"
@@ -287,7 +370,10 @@ recipe_arch() {
 build_arch() {
     recipe_arch
     have python3 || skip "python3 not found, cannot build the Arch package"
-    log "arch"
+    build_pq_host
+    local arch
+    arch=$(uname -m)
+    log "arch ($arch)"
     local root=$BUILD/arch/${NAME}-$VERSION
     stage "$root" /usr
     mkdir -p "$BUILD/arch" "$DIST" "$root/usr/share/licenses/$NAME"
@@ -297,10 +383,10 @@ build_arch() {
     local args=() d
     for d in "${ARCH_DEPENDS[@]}"; do args+=(--depend "$d"); done
     for d in "${ARCH_OPTDEPENDS[@]}"; do args+=(--optdepend "$d"); done
-    python3 "$ROOT/packaging/mkarch.py" "$root" "$DIST/$NAME-$PLAINVER-1-any.pkg.tar.xz" \
-        --name "$NAME" --version "$PLAINVER" --desc "$DESC" --url "$URL" --packager "$MAINT" \
+    python3 "$ROOT/packaging/mkarch.py" "$root" "$DIST/$NAME-$PLAINVER-1-$arch.pkg.tar.xz" \
+        --name "$NAME" --version "$PLAINVER" --arch "$arch" --desc "$DESC" --url "$URL" --packager "$MAINT" \
         "${args[@]}" --install "$BUILD/arch/ward.install" >/dev/null
-    log "  -> dist/$NAME-$PLAINVER-1-any.pkg.tar.xz   (install: sudo pacman -U ...)"
+    log "  -> dist/$NAME-$PLAINVER-1-$arch.pkg.tar.xz   (install: sudo pacman -U ...)"
 }
 
 # ---------------------------------------------------------------------------------------------- Void
@@ -314,7 +400,7 @@ pkgname=$NAME
 version=$PLAINVER
 revision=1
 wrksrc="$SRCNAME"
-build_style=meta
+hostmakedepends="cargo rust gcc"
 depends="$VOID_DEPENDS"
 short_desc="$DESC"
 maintainer="$MAINT"
@@ -323,8 +409,12 @@ homepage="$URL"
 distfiles="\${homepage}/releases/download/v$VERSION/$SRCNAME.tar.gz"
 checksum=SKIP
 
+do_build() {
+	(cd rust/ward_pq && cargo build --release --offline --locked)
+}
+
 do_install() {
-	DESTDIR=\${DESTDIR} ./install.sh --prefix /usr --no-post
+	WARD_REQUIRE_PQ=1 DESTDIR=\${DESTDIR} ./install.sh --prefix /usr --no-post
 	vlicense LICENSE
 	# no systemd on Void: the runit user service is in /usr/share/ward/runit
 	rm -rf \${DESTDIR}/usr/lib/systemd
@@ -335,13 +425,16 @@ TPL
 build_void() {
     recipe_void
     have xbps-create || skip "xbps-create not found (it comes with Void's xbps); template written to dist/recipes/void/template"
-    log "void"
+    build_pq_host
+    local arch
+    arch=$(uname -m)
+    log "void ($arch)"
     local root=$BUILD/void/${NAME}-$VERSION
     stage "$root" /usr
     mkdir -p "$DIST"
-    (cd "$DIST" && xbps-create -A noarch -n "${NAME}-${PLAINVER}_1" -s "$DESC" -D "$VOID_DEPENDS" -H "$URL" -l MIT \
+    (cd "$DIST" && xbps-create -A "$arch" -n "${NAME}-${PLAINVER}_1" -s "$DESC" -D "$VOID_DEPENDS" -H "$URL" -l MIT \
         -m "$MAINT" -t "net" "$root" >/dev/null)
-    log "  -> dist/${NAME}-${PLAINVER}_1.noarch.xbps   (install: sudo xbps-install -R dist $NAME)"
+    log "  -> dist/${NAME}-${PLAINVER}_1.$arch.xbps   (install: sudo xbps-install -R dist $NAME)"
 }
 
 # ---------------------------------------------------------------------------------------------- Alpine
@@ -354,16 +447,21 @@ pkgver=$ALPVER
 pkgrel=0
 pkgdesc="$DESC"
 url="$URL"
-arch="noarch"
+arch="x86_64 aarch64"
 license="MIT"
 depends="python3 py3-gobject3 gtk4.0 libadwaita py3-slixmpp py3-markdown-it-py py3-cryptography"
+makedepends="cargo rust"
 subpackages="\$pkgname-doc \$pkgname-bash-completion \$pkgname-zsh-completion \$pkgname-fish-completion"
 source="$SRCNAME.tar.gz::$URL/releases/download/v$VERSION/$SRCNAME.tar.gz"
 builddir="\$srcdir/$SRCNAME"
 options="!check"   # the test-suite needs a display and a Prosody server
 
+build() {
+	(cd rust/ward_pq && cargo build --release --offline --locked)
+}
+
 package() {
-	DESTDIR="\$pkgdir" ./install.sh --prefix /usr --no-post
+	WARD_REQUIRE_PQ=1 DESTDIR="\$pkgdir" ./install.sh --prefix /usr --no-post
 	install -Dm644 LICENSE "\$pkgdir"/usr/share/licenses/\$pkgname/LICENSE
 }
 APK
@@ -401,6 +499,8 @@ KEYWORDS="~amd64 ~arm64"
 IUSE="gpg spell"
 REQUIRED_USE="${PYTHON_REQUIRED_USE}"
 
+BDEPEND=">=virtual/rust-1.88"
+
 RDEPEND="
 	${PYTHON_DEPS}
 	>=gui-libs/gtk-4.12:4[introspection]
@@ -418,10 +518,12 @@ RDEPEND="
 	')
 "
 
-src_compile() { :; }
+src_compile() {
+	(cd rust/ward_pq && cargo build --release --offline --locked) || die
+}
 
 src_install() {
-	DESTDIR="${D}" ./install.sh --prefix "${EPREFIX}/usr" --no-post || die
+	WARD_REQUIRE_PQ=1 DESTDIR="${D}" ./install.sh --prefix "${EPREFIX}/usr" --no-post || die
 	sed -i "s|^PY=\${WARD_PYTHON:-}|PY=\${WARD_PYTHON:-${PYTHON}}|" "${ED}/usr/bin/ward" || die
 	dodoc README.md
 }
@@ -461,16 +563,18 @@ RUN_DEPENDS=	\${PYTHON_PKGNAMEPREFIX}slixmpp>=1.8:net-im/py-slixmpp@\${PY_FLAVOR
 
 USES=		desktop-file-utils gnome python:3.11+ shebangfix
 USE_GNOME=	gtk40 libadwaita pygobject3
-NO_ARCH=	yes
-NO_BUILD=	yes
+BUILD_DEPENDS=	rust>0:lang/rust
 
 OPTIONS_DEFINE=	GPG
 OPTIONS_DEFAULT=	GPG
 GPG_DESC=	OpenPGP encryption with GnuPG
 GPG_RUN_DEPENDS=	gpg:security/gnupg
 
+do-build:
+	cd \${WRKSRC}/rust/ward_pq && cargo build --release --offline --locked
+
 do-install:
-	cd \${WRKSRC} && \${SETENV} DESTDIR=\${STAGEDIR} ./install.sh --prefix \${PREFIX} \\
+	cd \${WRKSRC} && \${SETENV} WARD_REQUIRE_PQ=1 DESTDIR=\${STAGEDIR} ./install.sh --prefix \${PREFIX} \\
 		--mandir \${PREFIX}/share/man/man1 --no-post --no-system-links
 	\${REINPLACE_CMD} -e 's|^PY=\$\${WARD_PYTHON:-}|PY=\$\${WARD_PYTHON:-\${PYTHON_CMD}}|' \${STAGEDIR}\${PREFIX}/bin/ward
 
@@ -478,7 +582,7 @@ do-install:
 MK
     printf '%s\n\nWWW: %s\n' "$LONGDESC" "$URL" > "$port/pkg-descr"
     local s=$BUILD/plist/freebsd
-    WARD_NO_SYSTEMD=1 stage "$s" /usr/local --mandir /usr/local/share/man/man1
+    WARD_REQUIRE_PQ=0 WARD_NO_SYSTEMD=1 stage "$s" /usr/local --mandir /usr/local/share/man/man1
     python3 "$ROOT/packaging/plist.py" "$s" /usr/local freebsd > "$port/pkg-plist"
 }
 
@@ -487,12 +591,14 @@ build_freebsd() {
     if [ "$(uname -s)" != FreeBSD ] || ! have pkg; then
         skip "a FreeBSD .pkg is built on FreeBSD; the port was written to dist/recipes/freebsd/net-im/ward/"
     fi
+    build_pq_host
     log "freebsd"
     local root=$BUILD/freebsd/stage
     WARD_NO_SYSTEMD=1 stage "$root" /usr/local --mandir /usr/local/share/man/man1 --no-system-links
     gzip -9nf "$root/usr/local/share/man/man1/ward.1"
-    local py
+    local py abi
     py=$(python3 -c 'import sys; print("py%d%d" % sys.version_info[:2])')
+    abi=$(pkg config ABI)
     local manifest=$BUILD/freebsd/+MANIFEST
     {
         echo "name: $NAME"
@@ -502,8 +608,8 @@ build_freebsd() {
         echo "desc: \"$(echo "$LONGDESC" | tr '\n' ' ')\""
         echo "maintainer: ward@users.noreply.github.com"
         echo "www: $URL"
-        echo "abi: \"FreeBSD:*:*\""
-        echo "arch: \"freebsd:*:*\""
+        echo "abi: \"$abi\""
+        echo "arch: \"$abi\""
         echo "prefix: /usr/local"
         echo "licenselogic: single"
         echo "licenses: [MIT]"
@@ -538,7 +644,7 @@ PERMIT_PACKAGE =	Yes
 
 MODULES =		lang/python
 MODPY_BUILDDEP =	No
-NO_BUILD =		Yes
+BUILD_DEPENDS =		lang/rust
 NO_TEST =		Yes
 
 RUN_DEPENDS =		devel/desktop-file-utils \\
@@ -552,8 +658,11 @@ RUN_DEPENDS =		devel/desktop-file-utils \\
 			x11/gtksourceview5 \\
 			security/gnupg
 
+do-build:
+	cd \${WRKSRC}/rust/ward_pq && cargo build --release --offline --locked
+
 do-install:
-	cd \${WRKSRC} && DESTDIR=\${DESTDIR} ./install.sh --prefix \${PREFIX} \\
+	cd \${WRKSRC} && WARD_REQUIRE_PQ=1 DESTDIR=\${DESTDIR} ./install.sh --prefix \${PREFIX} \\
 		--mandir \${PREFIX}/man/man1 --no-post --no-system-links
 	sed -i 's|^PY=\$\${WARD_PYTHON:-}|PY=\$\${WARD_PYTHON:-\${MODPY_BIN}}|' \${PREFIX}/bin/ward
 
@@ -561,7 +670,7 @@ do-install:
 MK
     echo "$LONGDESC" > "$port/pkg/DESCR"
     local s=$BUILD/plist/openbsd
-    WARD_NO_SYSTEMD=1 stage "$s" /usr/local --mandir /usr/local/man/man1
+    WARD_REQUIRE_PQ=0 WARD_NO_SYSTEMD=1 stage "$s" /usr/local --mandir /usr/local/man/man1
     python3 "$ROOT/packaging/plist.py" "$s" /usr/local openbsd > "$port/pkg/PLIST"
 }
 
@@ -587,8 +696,8 @@ HOMEPAGE=	$URL
 COMMENT=	XMPP client for GTK 4 and libadwaita, encrypted by default
 LICENSE=	mit
 
-USE_LANGUAGES=	# none
-NO_BUILD=	yes
+USE_LANGUAGES=	c
+TOOL_DEPENDS+=	rust>=1.88:../../lang/rust
 USE_TOOLS+=	bash:run
 
 DEPENDS+=	\${PYPKGPREFIX}-gobject3-[0-9]*:../../devel/py-gobject3
@@ -600,8 +709,11 @@ DEPENDS+=	gtk4>=4.12:../../x11/gtk4
 
 PYTHON_VERSIONS_INCOMPATIBLE=	27 38 39 310
 
+do-build:
+	cd \${WRKSRC}/rust/ward_pq && cargo build --release --offline --locked
+
 do-install:
-	cd \${WRKSRC} && \${SETENV} DESTDIR=\${DESTDIR} ./install.sh --prefix \${PREFIX} \\
+	cd \${WRKSRC} && \${SETENV} WARD_REQUIRE_PQ=1 DESTDIR=\${DESTDIR} ./install.sh --prefix \${PREFIX} \\
 		--mandir \${PREFIX}/\${PKGMANDIR}/man1 --no-post --no-system-links
 
 .include "../../lang/python/application.mk"
@@ -609,7 +721,7 @@ do-install:
 MK
     echo "$LONGDESC" > "$pkg/DESCR"
     local s=$BUILD/plist/netbsd
-    WARD_NO_SYSTEMD=1 stage "$s" /usr/pkg --mandir /usr/pkg/man/man1
+    WARD_REQUIRE_PQ=0 WARD_NO_SYSTEMD=1 stage "$s" /usr/pkg --mandir /usr/pkg/man/man1
     python3 "$ROOT/packaging/plist.py" "$s" /usr/pkg netbsd > "$pkg/PLIST"
 }
 
@@ -643,7 +755,7 @@ build_flatpak() {
 # docker; APPIMAGE_CONTAINER=1 does that on Ubuntu too.
 APPIMAGE_RUNTIME_URL=https://github.com/AppImage/type2-runtime/releases/download/continuous
 # Ubuntu 24.04's packages the AppImage is made of (CI installs them with: ./package.sh appimage-deps)
-APPIMAGE_DEB_DEPS="patchelf squashfs-tools curl ca-certificates python3-pip python3-gi python3-gi-cairo
+APPIMAGE_DEB_DEPS="patchelf squashfs-tools curl ca-certificates gcc libc6-dev python3-pip python3-gi python3-gi-cairo
 python3-gst-1.0 gir1.2-girepository-2.0 gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-gtksource-5 gir1.2-secret-1
 gir1.2-spelling-1 libspelling-1-1 libenchant-2-2 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0
 gir1.2-gst-plugins-bad-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
@@ -661,11 +773,16 @@ gi.require_version('Gst','1.0'); gi.require_version('GstWebRTC','1.0')" 2>/dev/n
 }
 
 appimage_blocker() {  # why this machine cannot build the AppImage itself (nothing when it can)
-    local py
-    if ! have dpkg; then echo "this is not Debian or Ubuntu"; return 0; fi
-    for t in patchelf mksquashfs curl; do
+    local py cargo_bin ma
+    ma=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("MULTIARCH") or "")' 2>/dev/null || true)
+    if [ ! -f /etc/debian_version ] || [ -z "$ma" ] || [ ! -d "/usr/lib/$ma" ]; then
+        echo "this is not Debian or Ubuntu"; return 0
+    fi
+    for t in patchelf mksquashfs curl cc; do
         have "$t" || { echo "$t not found"; return 0; }
     done
+    cargo_bin=$(find_cargo) || { echo "cargo not found"; return 0; }
+    rustc_ok "$cargo_bin" || { echo "rustc 1.88+ not found"; return 0; }
     py=$(appimage_python) || { echo "no Python with PyGObject, GTK 4, libadwaita and GStreamer WebRTC"; return 0; }
     "$py" -m pip --version >/dev/null 2>&1 || echo "pip not found for $py"
     return 0
@@ -678,17 +795,27 @@ build_appimage_container() {
     image=${APPIMAGE_IMAGE:-docker.io/library/ubuntu:24.04}
     log "appimage: $1, so in $image with $(basename "$engine")"
     # rootful docker writes as root: hand the file back (rootless podman already writes as this user)
-    case "$engine" in */docker) owner="chown $(id -u):$(id -g) /src/dist/$NAME-$VERSION-*.AppImage" ;; esac
-    mkdir -p "$DIST"
-    "$engine" run --rm -v "$ROOT:/src:Z" "$image" bash -c "set -e
+    case "$engine" in */docker) owner="chown $(id -u):$(id -g) /out/$NAME-$VERSION-*.AppImage" ;; esac
+    local srcstage=$BUILD/appimage-src
+    rm -rf "$srcstage"
+    mkdir -p "$DIST" "$srcstage" "$BUILD/appimage-rustup" "$BUILD/appimage-cargo"
+    tar -C "$ROOT" --exclude=./build --exclude=./dist --exclude=./.git --exclude=./rust/ward_pq/target \
+        --exclude=./rust/ward_pq/vendor --exclude=./rust/ward_pq/.cargo -cf - . | tar -C "$srcstage" -xf -
+    "$engine" run --rm -v "$srcstage:/src:Z" -v "$DIST:/out:Z" \
+        -v "$BUILD/appimage-rustup:/rustup:Z" -v "$BUILD/appimage-cargo:/cargo:Z" "$image" bash -c "set -e
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
         apt-get install -y -qq --no-install-recommends $deps >/dev/null
-        mkdir /tmp/ward
-        tar -C /src --exclude=./build --exclude=./dist --exclude=./.git -cf - . | tar -C /tmp/ward -xf -
+        export RUSTUP_HOME=/rustup CARGO_HOME=/cargo
+        export PATH=\"\$CARGO_HOME/bin:\$PATH\"
+        if ! command -v rustc >/dev/null 2>&1 || [ \"\$(rustc --version | awk '{split(\$2,a,\".\"); printf \"%d%02d\", a[1], a[2]}')\" -lt 188 ]; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path >/dev/null
+        fi
+        mkdir -p /tmp/ward
+        tar -C /src -cf - . | tar -C /tmp/ward -xf -
         cd /tmp/ward
         APPIMAGE_CONTAINER= PKG_CHILD=1 ./package.sh appimage
-        cp dist/$NAME-$VERSION-*.AppImage /src/dist/
+        cp dist/$NAME-$VERSION-*.AppImage /out/
         $owner" || exit 1
 }
 
@@ -700,6 +827,7 @@ build_appimage() {
         build_appimage_container "${why:-APPIMAGE_CONTAINER is set}"
         return 0
     fi
+    build_pq_host
     py=$(appimage_python)
     local arch runtime
     arch=$(uname -m)
@@ -760,9 +888,12 @@ HELP
 
 release_files() {  # this version's packages in dist/, by their exact names (other versions are left out)
     local f
-    for f in "$DIST/$SRCNAME.tar.gz" "$DIST/${NAME}_${DEBVER}_all.deb" "$DIST/$NAME-$DEBVER"-1.*.rpm \
-             "$DIST/$NAME-$PLAINVER"-1-any.pkg.tar.* "$DIST/$NAME-${PLAINVER}"_1.*.xbps "$DIST/$NAME-$PLAINVER.pkg" \
+    for f in "$DIST/$SRCNAME.tar.gz" "$DIST/${NAME}_${DEBVER}_"*.deb "$DIST/$NAME-$DEBVER"-1.*.rpm \
+             "$DIST/$NAME-$PLAINVER"-1-*.pkg.tar.* "$DIST/$NAME-${PLAINVER}"_1.*.xbps "$DIST/$NAME-$PLAINVER.pkg" \
              "$DIST/$NAME-$VERSION.flatpak" "$DIST/$NAME-$VERSION"-*.AppImage; do
+        case "$f" in
+            *-debuginfo-*|*-debugsource-*) continue ;;
+        esac
         [ -f "$f" ] && echo "$f"
     done
     return 0
@@ -821,8 +952,8 @@ if [ "$container" -eq 1 ]; then
     [ "${targets[*]}" = all ] && targets=(rpm)
     log "building [${targets[*]}] in $image with $(basename "$engine")"
     "$engine" run --rm -v "$ROOT:/src:Z" -w /src "$image" bash -c \
-        "dnf -y -q install rpm-build python3 tar gzip findutils sed >/dev/null && \
-         cp -r /src /tmp/build-src && cd /tmp/build-src && rm -rf dist build && ./package.sh ${targets[*]} && \
+        "dnf -y -q install rpm-build cargo rust gcc python3 tar gzip findutils sed >/dev/null && \
+         cp -r /src /tmp/build-src && cd /tmp/build-src && rm -rf dist build rust/ward_pq/target && ./package.sh ${targets[*]} && \
          mkdir -p /src/dist && cp dist/*.rpm dist/*.tar.gz dist/*.deb /src/dist/ 2>/dev/null; true"
     summary
     exit 0

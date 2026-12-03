@@ -330,8 +330,18 @@ class Preferences:
             self._account_rows.append(row)
 
     def _page_encryption(self, page, groups) -> None:
+        enc = groups.get("Encryption")
+        pq = getattr(self.core, "pq", None)
+        if enc is not None and pq is not None:
+            pq_row = Adw.ActionRow(
+                title=_("Ward PQ (PQXDH + SPQR)"),
+                subtitle=_("Post-quantum backend active") if pq.available else _("Rust PQ library not built"),
+            )
+            pq_row.add_suffix(Gtk.Image.new_from_icon_name(
+                "emblem-ok-symbolic" if pq.available else "dialog-information-symbolic"
+            ))
+            enc.add(pq_row)
         if self.core.omemo is None or not deps.legacy_omemo_available():
-            enc = groups.get("Encryption")
             if enc is not None:
                 row = Adw.ActionRow(title=_("Install encryption support…") if self.core.omemo is None
                                     else _("Add legacy OMEMO for older apps…"), activatable=True,

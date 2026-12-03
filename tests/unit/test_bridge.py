@@ -133,8 +133,9 @@ class BridgeTests(unittest.TestCase):
             sessions={1: SimpleNamespace(online=True)},
             roster=_Roster(),
             chats=_Chats(),
-            requests=SimpleNamespace(items=lambda: [SimpleNamespace(account_id=1, jid="new@ex.org")]),
+            requests=SimpleNamespace(items=lambda: [SimpleNamespace(account_id=1, jid="new@ex.org", encryption="omemo2")]),
             accept_request=accept_req,
+            pq=SimpleNamespace(available=True),
             omemo=SimpleNamespace(available=True),
         )
         cfg = BridgeConfig(
@@ -162,9 +163,17 @@ class BridgeTests(unittest.TestCase):
             await runner._run_command(admin_chat, "invite", "test@sonder.guru", is_admin=True)
             self.assertEqual(invited, ["test@sonder.guru"])
 
-            # Incoming contact request notifies admin, shorthand !accept approves it
+            # Incoming contact request notifies admin (with pre-quantum warning when OMEMO 2), shorthand !accept approves it
             await runner._check_requests()
+            self.assertIn("pre-quantum OMEMO 2", messaging.sent[-1][1])
             self.assertIn("Reply !accept or !deny", messaging.sent[-1][1])
+            # Duplicate _on_pre_quantum_chat notification for the same peer is suppressed; new peer alerts admin
+            runner._on_pre_quantum_chat(core, admin_chat, "new@ex.org", "omemo2")
+            before_count = len(messaging.sent)
+            runner._on_pre_quantum_chat(core, admin_chat, "other@ex.org", "omemo")
+            await asyncio.sleep(0.02)
+            self.assertEqual(len(messaging.sent), before_count + 1)
+            self.assertIn("OMEMO (0.3)", messaging.sent[-1][1])
             await runner._run_command(admin_chat, "accept", "", is_admin=True)
             self.assertEqual(accepted, ["new@ex.org"])
 
@@ -182,6 +191,7 @@ class BridgeTests(unittest.TestCase):
                                        body="!status", attachments=[])
             await runner._handle_inbound(room_chat, room_msg, "guest@ex.org", is_admin=False)
             self.assertEqual(messaging.sent[-1][0], 3)
+            self.assertIn("PQ: on", messaging.sent[-1][1])
 
             # mark_mcp_reply sets replied_via_mcp on existing ChatState
             st = runner._state_for(admin_chat.id, True)

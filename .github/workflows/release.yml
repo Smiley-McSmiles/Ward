@@ -12,8 +12,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - run: python3 tools/check_version.py "${GITHUB_REF_NAME}"
-      - run: sudo apt-get update && sudo apt-get install -y rpm
+      - run: sudo apt-get update && sudo apt-get install -y rpm gcc libc6-dev
       - run: ./package.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -24,9 +25,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - run: |
           sudo apt-get update
-          sudo apt-get install -y patchelf squashfs-tools python3-pip python3-gi python3-gi-cairo python3-gst-1.0 \
+          sudo apt-get install -y gcc libc6-dev patchelf squashfs-tools python3-pip python3-gi python3-gi-cairo python3-gst-1.0 \
             gir1.2-girepository-2.0 gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-gtksource-5 gir1.2-secret-1 \
             gir1.2-spelling-1 libspelling-1-1 libenchant-2-2 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 \
             gir1.2-gst-plugins-bad-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good \

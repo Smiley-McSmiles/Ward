@@ -39,8 +39,11 @@ class McpServerTests(unittest.TestCase):
                 self.assertEqual(init["result"]["serverInfo"]["name"], "ward")
 
                 tools = await srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-                names = {t["name"] for t in tools["result"]["tools"]}
-                self.assertTrue({"send_message", "send_file", "wait_for_messages", "get_messages"} <= names)
+                by_name = {t["name"]: t for t in tools["result"]["tools"]}
+                self.assertTrue({"ward_status", "send_message", "send_file", "wait_for_messages", "get_messages"} <= set(by_name))
+                self.assertIn("PQ", by_name["ward_status"]["description"])
+                self.assertIn("PQ", by_name["send_message"]["description"])
+                self.assertIn("pre-quantum", by_name["list_requests"]["description"])
 
                 res = await srv.handle_request({
                     "jsonrpc": "2.0",

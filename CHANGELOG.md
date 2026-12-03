@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.1.1 (2026-12-03)
+
+Ward 1.1.1 introduces **PQ** (`urn:ward:pq:0`), Ward's default post-quantum end-to-end encryption protocol powered by a native Rust cryptographic library (`libward_pq.so`), with automatic fallback to OMEMO 2 and legacy OMEMO when peers do not advertise PQ, alongside conversation bottom-snapping and message-entrance animation refinements.
+
+### Post-Quantum Encryption (`urn:ward:pq:0`, PQXDH + SPQR)
+
+- Add `rust/ward_pq` (`libward_pq.so` / `libward_pq.dylib`), an MIT-licensed Rust `cdylib` loaded via pure stdlib `ctypes` (`ward.core.pq.ffi`) using permissive RustCrypto and Dalek crates (ML-KEM-1024, X25519, Ed25519, HKDF-SHA-512, HMAC-SHA-512, AES-256-GCM).
+- Implement PQXDH session establishment, Double Ratchet with Sparse Post-Quantum Ratchet (SPQR) ML-KEM-1024 epoch ratcheting, bounded skipped-message-key caching, and XEP-0420 SCE payload wrapping in `ward.core.pq` (`service.py`, `stanzas.py`, `storage.py`, migration `0004_pq.sql`).
+- Make **PQ** the primary default encryption protocol (`encryption.protocol = "pq"` in Preferences > Encryption), with automatic secondary fallback to OMEMO 2 and tertiary fallback to legacy OMEMO 0.3 when peers lack PQ devices (and no silent downgrade when a peer advertises PQ devices).
+- Add top-menu `PQ` selection, per-chat/contact encryption selectors, `ward --check` / `xmpp:` URI support, `DevicesDialog` trust management, JSON-RPC API / MCP / AI bridge PQ status & pre-quantum request metadata, and a deduplicated pre-quantum encryption warning popup (plus request-list/banner notices) when initiating new OMEMO or OMEMO 2 chats/requests.
+- Update `install.sh`, `package.sh`, Flatpak (`org.freedesktop.Sdk.Extension.rust-stable`), AppImage (`ubuntu:24.04` container build), `deb`, `rpm`, Arch, Void, Alpine, Gentoo, and BSD packaging recipes to compile and bundle `libward_pq.so` cleanly offline.
+
+### Interface & Scroll Polish
+
+- Prevent GTK layout/measurement jitter from clearing bottom-stickiness during new-message arrival, keep `scroll_to_bottom()` ordered before `GtkListView::scroll_to` so pending anchors are not cancelled, and unstick promptly on explicit upward wheel scrolls.
+- Smooth the `.message-row.animate-enter` CSS keyframe entrance (`24px`, `380ms` cubic-bezier).
+
 ## v1.1.0 (2026-11-29)
 
 Ward 1.1.0 adds optional headless, JSON API, stdio MCP server, and AI harness bridge capabilities alongside GUI bubble-wrapping and animation polish.

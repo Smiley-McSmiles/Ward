@@ -3,6 +3,15 @@
   "runtime": "org.gnome.Platform",
   "runtime-version": "50",
   "sdk": "org.gnome.Sdk",
+  "sdk-extensions": [
+    "org.freedesktop.Sdk.Extension.rust-stable"
+  ],
+  "build-options": {
+    "append-path": "/usr/lib/sdk/rust-stable/bin",
+    "env": {
+      "CARGO_HOME": "/run/build/ward/cargo"
+    }
+  },
   "command": "ward",
   "finish-args": [
     "--share=network",
@@ -63,14 +72,24 @@
       "name": "ward",
       "buildsystem": "simple",
       "build-commands": [
-        "./install.sh --prefix /app --no-post --no-system-links"
+        "cd rust/ward_pq && cargo build --release --offline --locked",
+        "WARD_REQUIRE_PQ=1 ./install.sh --prefix /app --no-post --no-system-links"
       ],
       "sources": [
         {
           "type": "dir",
           "path": "../..",
-          "skip": ["build", "dist", ".git", "tests/screenshots"]
-        }
+          "skip": [
+            "build",
+            "dist",
+            ".git",
+            "tests/screenshots",
+            "rust/ward_pq/target",
+            "rust/ward_pq/vendor",
+            "rust/ward_pq/.cargo"
+          ]
+        },
+        "cargo-sources.json"
       ]
     }
   ]

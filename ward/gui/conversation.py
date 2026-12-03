@@ -21,11 +21,13 @@ from .message_row import MessageRow
 
 log = logging.getLogger("ward.gui")
 
-ENC_ICONS = {"omemo": ("ward-lock-symbolic", ""), "omemo-legacy": ("ward-lock-symbolic", "trust-undecided"),
+ENC_ICONS = {"pq": ("ward-lock-symbolic", ""), "omemo": ("ward-lock-symbolic", ""),
+             "omemo-legacy": ("ward-lock-symbolic", "trust-undecided"),
              "pgp": ("ward-key-symbolic", ""), "plain": ("ward-lock-open-symbolic", "lock-off"),
              "blocked": ("ward-shield-warning-symbolic", "trust-distrusted")}
-ENC_TITLES = {"omemo": "Encrypted with OMEMO", "omemo-legacy": "Encrypted with legacy OMEMO",
-              "pgp": "Encrypted with OpenPGP", "plain": "Not encrypted", "blocked": "Can't send encrypted"}
+ENC_TITLES = {"pq": "Encrypted with PQ (PQXDH + SPQR)", "omemo": "Encrypted with OMEMO",
+              "omemo-legacy": "Encrypted with legacy OMEMO", "pgp": "Encrypted with OpenPGP",
+              "plain": "Not encrypted", "blocked": "Can't send encrypted"}
 
 
 def selected_text(widget: Gtk.Widget) -> str:
@@ -69,6 +71,9 @@ class ConversationView(Gtk.Box):
         self._menu_selection = ""
         self._code_toast: Adw.Toast | None = None
         self._last_value = 0.0          # the adjustment, to tell the user scrolling from the list relaying out
+        self._last_upper = 0.0
+        self._last_page_size = 0.0
+        self._user_scroll_until = 0
         self._unstick_source = 0        # the one pending "did the user scroll away?" check
         self._scroll_idle = 0
         self._settle_idle = 0
@@ -253,6 +258,21 @@ class ConversationView(Gtk.Box):
         self.vadj.connect("value-changed", self._on_scrolled)
         self.vadj.connect("notify::upper", self._on_upper)
         self.vadj.connect("notify::page-size", self._on_upper)
+        scroll_ctrl = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        scroll_ctrl.connect("scroll", self._on_user_wheel)
+        self.scroller.add_controller(scroll_ctrl)
+        touch_drag = Gtk.GestureDrag()
+        touch_drag.set_touch_only(True)
+        touch_drag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        touch_drag.connect("drag-begin", lambda *_: self._mark_user_scroll())
+        self.scroller.add_controller(touch_drag)
+        vbar = self.scroller.get_vscrollbar()
+        if vbar is not None:
+            bar_click = Gtk.GestureClick()
+            bar_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            bar_click.connect("pressed", lambda *_: self._mark_user_scroll())
+            vbar.add_controller(bar_click)
 
         overlay = Gtk.Overlay()
         overlay.set_child(self.scroller)
@@ -677,6 +697,11 @@ class ConversationView(Gtk.Box):
             if (newest is not None and newest.outgoing) or self._at_bottom():
                 self._stick = True
             if self._stick:
+                # Protect _stick immediately before GTK's layout pass measures the newly added row
+                self._auto_until = max(self._auto_until, GLib.get_monotonic_time() + 600_000)
+                if self._unstick_source:
+                    GLib.source_remove(self._unstick_source)
+                    self._unstick_source = 0
                 # a message sent or received while the list follows the bottom slides up into place
                 if added <= 3 and newest is not None and self.settings["appearance.message_animations"]:
                     row = self.rows.get(newest.id)
@@ -718,17 +743,41 @@ class ConversationView(Gtk.Box):
         moves the view while it re-measures; that must not count as the user scrolling away from the bottom."""
         self._layout_until = GLib.get_monotonic_time() + 250_000
 
+    def _mark_user_scroll(self) -> None:
+        self._user_scroll_until = GLib.get_monotonic_time() + 600_000
+        self._auto_until = 0
+        self._layout_until = 0
+        if getattr(self, "_scroll_idle", 0):
+            GLib.source_remove(self._scroll_idle)
+            self._scroll_idle = 0
+        if getattr(self, "_settle_idle", 0):
+            GLib.source_remove(self._settle_idle)
+            self._settle_idle = 0
+        for sid in getattr(self, "_settle_sources", ()):
+            GLib.source_remove(sid)
+        self._settle_sources = []
+
+    def _on_user_wheel(self, _ctrl, _dx: float, dy: float) -> bool:
+        if dy < 0:
+            self._mark_user_scroll()
+        return False
+
     def _on_scrolled(self, adj) -> None:
         # Only the user scrolling up lets go of the bottom.  The list moves the view by itself too, while it
         # measures a message (its estimated height first, then the real one), or a row is rebuilt (a receipt, a
-        # reaction): that must not unstick it.  So a move up is only believed after it has settled, and the list
-        # is put back at the bottom if the move came from a re-measure.
+        # reaction): that must not unstick it.  So a move up is only believed when the user actually scrolled
+        # or after layout has completely settled with no upper/page_size change.
         if not hasattr(self, "vadj"):
             return
         self._hide_hover_bar()
         value = adj.get_value()
+        upper = adj.get_upper()
+        page_size = adj.get_page_size()
         previous = self._last_value
+        upper_changed = abs(upper - self._last_upper) > 0.5 or abs(page_size - self._last_page_size) > 0.5
         self._last_value = value
+        self._last_upper = upper
+        self._last_page_size = page_size
         now = GLib.get_monotonic_time()
         if self._at_bottom():
             self._stick = True
@@ -736,13 +785,22 @@ class ConversationView(Gtk.Box):
             if self._unstick_source:
                 GLib.source_remove(self._unstick_source)
                 self._unstick_source = 0
+        elif now <= self._user_scroll_until and not self._programmatic_scroll and value < previous - 1:
+            self._stick = False
+            self._animate_ids.clear()
+            if self._unstick_source:
+                GLib.source_remove(self._unstick_source)
+                self._unstick_source = 0
+        elif self._stick and (now <= self._layout_until or now <= self._auto_until or upper_changed):
+            if self._unstick_source:
+                GLib.source_remove(self._unstick_source)
+                self._unstick_source = 0
+            self._queue_settle_bottom()
         elif not self._programmatic_scroll and value < previous - 1 and now > self._auto_until and \
                 now > self._layout_until and not self._unstick_source:
             # One check at a time: this runs for every pixel of a smooth scroll, and it used to queue a
             # timer per event, all of them asking the same question.
             self._unstick_source = GLib.timeout_add(120, self._maybe_unstick)
-        if self._stick and (now <= self._layout_until or now <= self._auto_until) and not self._at_bottom():
-            self._queue_settle_bottom()
         self._set_jump(not self._stick)
         if self._stick and self.chat is not None and self.chat.unread and self.core.window_focused:
             key = (self.chat.id, self.chat.unread)
@@ -798,7 +856,13 @@ class ConversationView(Gtk.Box):
     def _on_upper(self, *_a) -> None:
         if not hasattr(self, "vadj"):
             return
+        self._last_upper = self.vadj.get_upper()
+        self._last_page_size = self.vadj.get_page_size()
+        self._layout_until = max(self._layout_until, GLib.get_monotonic_time() + 400_000)
         if self._stick:
+            if self._unstick_source:
+                GLib.source_remove(self._unstick_source)
+                self._unstick_source = 0
             target = max(0.0, self.vadj.get_upper() - self.vadj.get_page_size())
             if abs(self.vadj.get_value() - target) > 0.5:
                 self._set_vadj(target)
@@ -824,12 +888,12 @@ class ConversationView(Gtk.Box):
 
     def _queue_scroll_to_bottom(self) -> None:
         if not self._scroll_idle:
-            self._scroll_idle = GLib.idle_add(self.scroll_to_bottom)
+            self._scroll_idle = GLib.idle_add(self.scroll_to_bottom, priority=GLib.PRIORITY_HIGH_IDLE + 15)
 
     def _queue_settle_bottom(self) -> None:
         if not getattr(self, "_settle_idle", 0):
             # Run after GTK layout (HIGH_IDLE + 10) and before paint (HIGH_IDLE + 20) so frames
-            # during a slide-up animation never render clipped and snap on the next frame.
+            # never render clipped and snap on the next frame.
             self._settle_idle = GLib.idle_add(self._run_settle_idle, priority=GLib.PRIORITY_HIGH_IDLE + 15)
 
     def _run_settle_idle(self) -> bool:
@@ -843,17 +907,16 @@ class ConversationView(Gtk.Box):
         self._cancel_scroll_timers()
         self._stick = True
         self._set_new_msg_pill(0)
-        self._auto_until = GLib.get_monotonic_time() + 450_000     # covers 200ms slide-up + measurement settle
+        self._auto_until = GLib.get_monotonic_time() + 600_000     # covers 240ms animation + measurement settle
         n = self.ml.store.get_n_items() if self.ml is not None else 0
-        newest = self.ml.store.get_item(n - 1) if n else None
-        unbound = newest is not None and newest.id not in self.rows
-        if n and (force or unbound):
-            self.list.scroll_to(n - 1, Gtk.ListScrollFlags.NONE, None)
         target = max(0.0, self.vadj.get_upper() - self.vadj.get_page_size())
+        # Set vadj BEFORE list.scroll_to: in GTK 4, vadj.set_value() fires adjustment_value_changed_cb which
+        # cancels a pending GtkListBase scroll_to anchor if called afterward.
         self._set_vadj(target)
+        if n:
+            self.list.scroll_to(n - 1, Gtk.ListScrollFlags.NONE, None)
         self._set_jump(False)
-        # settle right after the 200ms message slide-up animation finishes
-        for delay in (220, 350):
+        for delay in (60, 180, 320):
             self._settle_sources.append(GLib.timeout_add(delay, self._settle_bottom))
         return False
 
@@ -865,7 +928,14 @@ class ConversationView(Gtk.Box):
                 self._settle_sources.remove(sid)
         if getattr(self, "_stick", False) and hasattr(self, "vadj"):
             target = max(0.0, self.vadj.get_upper() - self.vadj.get_page_size())
-            self._set_vadj(target)
+            if abs(self.vadj.get_value() - target) > 0.5:
+                self._layout_until = max(self._layout_until, GLib.get_monotonic_time() + 300_000)
+                self._set_vadj(target)
+            if self.ml is not None:
+                n = self.ml.store.get_n_items()
+                newest = self.ml.store.get_item(n - 1) if n else None
+                if newest is not None and (newest.id not in self.rows or not self._at_bottom()):
+                    self.list.scroll_to(n - 1, Gtk.ListScrollFlags.NONE, None)
             self._set_jump(False)
         return False
 
@@ -972,8 +1042,21 @@ class ConversationView(Gtk.Box):
             self.banner.set_reveal_child(True)
 
         if chat.is_request:
-            show("dialog-question-symbolic", _("%s is not in your contacts. Messages from strangers can be spam.")
-                 % (chat.name or chat.jid),
+            text = _("%s is not in your contacts. Messages from strangers can be spam.") % (chat.name or chat.jid)
+            req = self.core.requests.find(chat.account_id, chat.jid)
+            enc = getattr(req, "encryption", "") if req is not None else ""
+            if not enc and self.ml is not None:
+                n = self.ml.store.get_n_items()
+                for i in range(n - 1, -1, -1):
+                    m = self.ml.store.get_item(i)
+                    if m is not None and not m.outgoing and m.encryption in ("omemo", "omemo2"):
+                        enc = m.encryption
+                        break
+            if enc == "omemo2":
+                text += _(" · OMEMO 2 (pre-quantum)")
+            elif enc == "omemo":
+                text += _(" · OMEMO (pre-quantum)")
+            show("dialog-question-symbolic", text,
                  [(_("Block"), self._block_request, "destructive-action"),
                   (_("Accept"), self._accept_request, "suggested-action")])
         elif acc is not None and acc.state != "online":
@@ -1054,19 +1137,30 @@ class ConversationView(Gtk.Box):
         box.append(title)
         if chat.encryption_reason:
             box.append(widgets.label(chat.encryption_reason, ["dim-label"], wrap=True))
-        elif state in ("omemo", "pgp"):
+        elif state in ("pq", "omemo", "pgp"):
             box.append(widgets.label(_("Only the people in this chat can read the messages, not the servers."),
                                      ["dim-label"], wrap=True))
-        choices = [("default", _("Default (OMEMO)"))]
-        if self.core.omemo is not None and self.core.omemo.available:
+        proto = self.core.settings.get("encryption.protocol", "pq")
+        proto_label = {"pq": _("PQ"), "omemo2": _("OMEMO 2"), "omemo-legacy": _("OMEMO")}.get(proto, _("PQ"))
+        choices = [("default", _("Default (%s)") % proto_label)]
+        pq = getattr(self.core, "pq", None)
+        if (pq is not None and pq.available) or chat.encryption == "pq":
+            choices.append(("pq", _("PQ")))
+        omemo = self.core.omemo
+        if (omemo is not None and omemo.available) or chat.encryption == "omemo2":
             choices.append(("omemo2", _("OMEMO 2")))
+        if (omemo is not None and omemo.available and omemo.legacy_enabled) or \
+                chat.encryption in ("omemo", "omemo-legacy"):
+            choices.append(("omemo-legacy", _("OMEMO")))
         if self.core.pgp is not None and self.core.pgp.enabled and chat.type == "chat":
             choices.append(("pgp", _("GPG/PGP")))
         choices.append(("off", _("Off")))
         group = None
         current = chat.encryption or "default"
         if current in ("omemo", "omemo-legacy"):
-            current = "default"
+            current = "omemo-legacy"
+        elif current in ("pqxdh", "spqr"):
+            current = "pq"
         for value, label in choices:
             b = Gtk.CheckButton(label=label, active=current == value)
             if group is None:
@@ -1402,6 +1496,9 @@ class ConversationView(Gtk.Box):
                 session = self.core.sessions.get(chat.account_id)
                 if session is not None and session.online and self.core.omemo is not None:
                     await self.core.omemo.forget_contact(session, chat.jid)
+                pq = getattr(self.core, "pq", None)
+                if session is not None and pq is not None:
+                    await pq.forget_contact(session, chat.jid)
                 if self.core.pgp is not None:
                     await self.core.pgp.forget_contact(chat.account_id, chat.jid)
         compat.alert(self, _("Clear history?"), _("Messages are deleted from this computer only."),

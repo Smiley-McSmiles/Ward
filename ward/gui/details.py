@@ -11,7 +11,8 @@ from . import compat, lifetime, widgets
 from .dialogs import BaseDialog, online_session
 
 NOTIFY = (("default", "Default"), ("all", "All messages"), ("mentions", "Mentions and replies"), ("none", "None"))
-ENCRYPTION = (("default", "Default (OMEMO)"), ("omemo2", "OMEMO 2"), ("pgp", "GPG/PGP"), ("off", "Off"))
+ENCRYPTION = (("default", "Default"), ("pq", "PQ"), ("omemo2", "OMEMO 2"),
+              ("omemo-legacy", "OMEMO"), ("pgp", "GPG/PGP"), ("off", "Off"))
 
 
 def DetailsDialog(window, chat: ChatItem, page: str = ""):
@@ -99,10 +100,19 @@ class ContactDetails(BaseDialog):
             sharing.add(add)
 
         sec = self.group(_("Privacy and encryption"))
+        pq = getattr(self.core, "pq", None)
+        omemo = self.core.omemo
         enc_choices = [x for x in ENCRYPTION
                        if (x[0] != "pgp" or (self.core.pgp is not None and self.core.pgp.enabled))
-                       and (x[0] != "omemo2" or (self.core.omemo is not None and self.core.omemo.available))]
-        current = "default" if chat.encryption in ("", "default", "omemo", "omemo-legacy") else chat.encryption
+                       and (x[0] != "pq" or (pq is not None and pq.available) or chat.encryption == "pq")
+                       and (x[0] != "omemo2" or (omemo is not None and omemo.available) or chat.encryption == "omemo2")
+                       and (x[0] != "omemo-legacy" or (omemo is not None and omemo.available and omemo.legacy_enabled)
+                            or chat.encryption in ("omemo", "omemo-legacy"))]
+        current = chat.encryption or "default"
+        if current in ("omemo", "omemo-legacy"):
+            current = "omemo-legacy"
+        elif current in ("pqxdh", "spqr"):
+            current = "pq"
         if current not in [v for v, _l in enc_choices]:
             current = "default"
         sec.add(_combo(_("Encryption"), enc_choices, current, self._set_encryption))
@@ -212,6 +222,9 @@ class ContactDetails(BaseDialog):
         async def go():
             session = online_session(self.core, self.acc)
             n = await self.core.omemo.forget_contact(session, jid) if self.core.omemo is not None else 0
+            pq = getattr(self.core, "pq", None)
+            if pq is not None:
+                n += await pq.forget_contact(session, jid)
             if self.core.pgp is not None:
                 n += await self.core.pgp.forget_contact(self.acc.id, jid)
             return n
@@ -233,6 +246,9 @@ class ContactDetails(BaseDialog):
             if check.get_active():
                 if self.core.omemo is not None:
                     await self.core.omemo.forget_contact(session, jid)
+                pq = getattr(self.core, "pq", None)
+                if pq is not None:
+                    await pq.forget_contact(session, jid)
                 if self.core.pgp is not None:
                     await self.core.pgp.forget_contact(self.acc.id, jid)
         compat.alert(self.toasts, _("Remove %s from your contacts?") % jid,
@@ -286,7 +302,7 @@ class GroupDetails(BaseDialog):
         prefs.add(_combo(_("Notifications"), NOTIFY, chat.notify or "default",
                          lambda v: self.run(self.core.chats.set_flags(chat, notify=v))))
         enc = Adw.ActionRow(title=_("Encryption"), subtitle=chat.encryption_reason or (
-            _("End-to-end encrypted") if chat.encryption_state in ("omemo", "omemo-legacy") else _("Not encrypted")))
+            _("End-to-end encrypted") if chat.encryption_state in ("pq", "omemo", "omemo-legacy") else _("Not encrypted")))
         prefs.add(enc)
         self.autojoin = Adw.SwitchRow(title=_("Join automatically"), subtitle=_("Bookmarked on your server"),
                                       active=bool(chat.options.get("autojoin", True)))

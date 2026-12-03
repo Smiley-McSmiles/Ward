@@ -45,6 +45,7 @@ NS_REFERENCE = "urn:xmpp:reference:0"
 NS_MUC_USER = "http://jabber.org/protocol/muc#user"
 NS_CONFERENCE = "jabber:x:conference"
 NS_EME = "urn:xmpp:eme:0"
+NS_PQ = "urn:ward:pq:0"
 NS_OMEMO2 = "urn:xmpp:omemo:2"
 NS_OMEMO = "eu.siacs.conversations.axolotl"
 NS_OPENPGP = "urn:xmpp:openpgp:0"
@@ -191,6 +192,7 @@ class ParsedMessage:
     muc_user: MucUser | None = None
     direct_invite: tuple[str, str, str] | None = None   # (room, password, reason)
     eme: str = ""
+    pq: ET.Element | None = None
     omemo2: ET.Element | None = None
     omemo: ET.Element | None = None
     openpgp: ET.Element | None = None
@@ -203,7 +205,7 @@ class ParsedMessage:
 
     @property
     def encrypted(self) -> bool:
-        return self.omemo2 is not None or self.omemo is not None or self.openpgp is not None
+        return self.pq is not None or self.omemo2 is not None or self.omemo is not None or self.openpgp is not None
 
     @property
     def is_me(self) -> bool:
@@ -393,6 +395,8 @@ def parse(el: ET.Element) -> ParsedMessage:
             m.direct_invite = (child.get("jid", ""), child.get("password", ""), child.get("reason", ""))
         elif tag == q(NS_EME, "encryption"):
             m.eme = child.get("namespace", "")
+        elif tag == q(NS_PQ, "encrypted"):
+            m.pq = child
         elif tag == q(NS_OMEMO2, "encrypted"):
             m.omemo2 = child
         elif tag == q(NS_OMEMO, "encrypted"):

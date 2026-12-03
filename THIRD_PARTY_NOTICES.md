@@ -59,6 +59,26 @@ the `legacy-omemo` optional dependency. The corresponding source for the version
 links above; the complete license text is in [LICENSES/AGPL-3.0.txt](LICENSES/AGPL-3.0.txt). Ward itself remains
 MIT-licensed.
 
+## Rust cryptographic backend (`libward_pq`)
+
+The native post-quantum encryption backend (`rust/ward_pq`, compiled into `libward_pq.so` for `urn:ward:pq:0` PQXDH +
+SPQR) is written in Rust under the MIT License and statically links only permissive crates from crates.io (pinned in
+`rust/ward_pq/Cargo.lock`). Full texts for `MIT`, `Apache-2.0`, and `BSD-3-Clause` are in [LICENSES/](LICENSES/).
+
+| Crate(s) | License | Source |
+| --- | --- | --- |
+| `ml-kem`, `module-lattice`, `aes-gcm`, `aes`, `ctr`, `cipher`, `aead`, `kem`, `universal-hash`, `polyval`, `ghash`, `hkdf`, `hmac`, `sha2`, `sha3`, `shake`, `digest`, `ed25519`, `signature`, `crypto-common`, `block-buffer`, `inout`, `cmov`, `ctutils`, `cpubits`, `cpufeatures`, `sponge-cursor`, `const-oid`, `der`, `pkcs8`, `spki`, `base64ct`, `zeroize`, `zeroize_derive` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto> |
+| `curve25519-dalek`, `x25519-dalek`, `ed25519-dalek`, `subtle` | `BSD-3-Clause` | <https://github.com/dalek-cryptography/curve25519-dalek> · <https://github.com/dalek-cryptography/subtle> |
+| `curve25519-dalek-derive` | `MIT OR Apache-2.0` | <https://github.com/dalek-cryptography/curve25519-dalek> |
+| `fiat-crypto` | `MIT OR Apache-2.0 OR BSD-1-Clause` | <https://github.com/mit-plv/fiat-crypto> |
+| `rand_core`, `getrandom` | `MIT OR Apache-2.0` | <https://github.com/rust-random> |
+| `serde`, `serde_core`, `serde_derive`, `serde_json`, `itoa`, `syn`, `quote`, `proc-macro2`, `semver` | `MIT OR Apache-2.0` | <https://github.com/serde-rs> · <https://github.com/dtolnay> |
+| `zmij` | `MIT` | <https://github.com/dtolnay/zmij> |
+| `unicode-ident` | `(MIT OR Apache-2.0) AND Unicode-3.0` | <https://github.com/dtolnay/unicode-ident> |
+| `base64`, `libc`, `cfg-if`, `autocfg`, `hybrid-array`, `keccak`, `num-traits`, `rustc_version`, `typenum` | `MIT OR Apache-2.0` | <https://crates.io/> |
+| `memchr` | `Unlicense OR MIT` | <https://github.com/BurntSushi/memchr> |
+| `r-efi` (UEFI target-gated dependency of `getrandom`, unused on Linux/BSD) | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | <https://github.com/r-efi/r-efi> |
+
 ## GTK, GStreamer and desktop libraries
 
 These are normally provided by the system. The AppImage also bundles the Ubuntu 24.04 versions, and the Flatpak

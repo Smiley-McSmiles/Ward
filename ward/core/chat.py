@@ -272,12 +272,16 @@ class ChatService(GObject.Object):
                 if policy == "block":
                     return
                 is_request = policy == "requests"
+        was_new = chat is None
         if chat is None:
             chat = await self.core.chats.get_or_create(acc.id, chat_jid, chat_type,
                                                        name=self.core.names.contact_name(acc.id, chat_jid),
                                                        is_request=is_request)
             if is_request:
-                await self.core.requests.add_request(acc, peer_bare, util.first_line(body), "message", chat.id)
+                await self.core.requests.add_request(acc, peer_bare, util.first_line(body), "message", chat.id,
+                                                     encryption=inc.encryption)
+        if was_new and not inc.outgoing and inc.mode == "live" and not is_pm and inc.encryption in ("omemo", "omemo2"):
+            self.core.notify_pre_quantum(acc.id, peer_bare, inc.encryption, chat=chat)
         if not chat.open and inc.mode != "scrollback":
             await self.core.chats.set_flags(chat, open=True)
 
@@ -382,7 +386,7 @@ class ChatService(GObject.Object):
         if inc.decrypt_error:
             extra["decrypt_error"] = inc.decrypt_error
         if not (inc.encryption or pm.encrypted) and not inc.outgoing and not inc.decrypt_error and \
-                chat.encryption_state in ("omemo", "omemo-legacy", "pgp"):
+                chat.encryption_state in ("pq", "omemo", "omemo-legacy", "pgp"):
             extra["unencrypted"] = True
         if pm.spoiler is not None:
             extra["spoiler"] = pm.spoiler
@@ -804,8 +808,9 @@ class ChatService(GObject.Object):
                 extra.pop("outbox", None)
                 extra["local_only"] = True
                 msg.extra = extra
-                msg.update(encryption="omemo2", status=max(msg.status, STATUS_SENT), error="")
-                await self.core.chats.update_message_fields(msg.id, encryption="omemo2", status=msg.status,
+                enc_name = "pq" if self.core.e2e.method(chat) == "pq" else "omemo2"
+                msg.update(encryption=enc_name, status=max(msg.status, STATUS_SENT), error="")
+                await self.core.chats.update_message_fields(msg.id, encryption=enc_name, status=msg.status,
                                                             error="", extra=extra)
             return True
         except EncryptionBlocked as e:

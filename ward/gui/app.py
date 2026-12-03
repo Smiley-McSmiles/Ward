@@ -621,16 +621,26 @@ class WardApplication(Adw.Application):
                 self.pending_uri = text
             return
         acc = next((a for a in accounts if self.core.contacts.get(a.id, u.jid) is not None), accounts[0])
-        if u.omemo:
+        if u.omemo or u.pq:
             s = self.core.sessions.get(acc.id)
-            if s is not None and s.online and self.core.omemo is not None:
+            if s is not None:
                 async def verify():
-                    ok, bad = await self.core.omemo.verify_uri(s, u)
+                    ok = bad = 0
+                    if u.omemo and s.online and self.core.omemo is not None:
+                        o, b = await self.core.omemo.verify_uri(s, u)
+                        ok += o
+                        bad += b
+                    pq = getattr(self.core, "pq", None)
+                    if u.pq and pq is not None:
+                        o, b = await pq.verify_uri(s, u)
+                        ok += o
+                        bad += b
                     if bad:
                         compat.toast(w, _("Some fingerprints in the link did not match"))
                     elif ok:
                         compat.toast(w, _("Verified %d devices") % ok)
-                aio.spawn(verify())
+                if (u.omemo and s.online and self.core.omemo is not None) or (u.pq and getattr(self.core, "pq", None) is not None):
+                    aio.spawn(verify())
         if util.bare(u.jid) == acc.jid:
             return
         if u.action == "join" or (not u.action and self.core.muc.is_room(acc.id, u.jid)):

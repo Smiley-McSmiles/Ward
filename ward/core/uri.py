@@ -16,6 +16,7 @@ class XmppUri:
     action: str = ""                                  # "" | message | join | roster | subscribe | register |
     params: dict[str, str] = field(default_factory=dict)  # command | disco | invite | ...
     omemo: dict[int, str] = field(default_factory=dict)   # device id -> fingerprint (hex), from omemo-sid-N=...
+    pq: dict[int, str] = field(default_factory=dict)      # device id -> fingerprint (hex), from pq-sid-N=...
 
     @property
     def is_invite(self) -> bool:
@@ -60,6 +61,11 @@ def parse_xmpp(uri: str) -> XmppUri | None:
                 if _FP_RE.match(v):
                     out.omemo[int(m.group(1))] = v.lower()
                 continue
+            pm = re.match(r"^pq-sid-(\d+)$", k)
+            if pm:
+                if _FP_RE.match(v):
+                    out.pq[int(pm.group(1))] = v.lower()
+                continue
             out.params[k] = v
     return out
 
@@ -69,13 +75,15 @@ def _q(s: str) -> str:
 
 
 def build_xmpp(jid: str, action: str = "", params: dict[str, str] | None = None,
-               omemo: dict[int, str] | None = None) -> str:
+               omemo: dict[int, str] | None = None, pq: dict[int, str] | None = None) -> str:
     out = "xmpp:" + quote(jid, safe="@/!$&'()*+,=:")
     items: list[str] = []
     for k, v in (params or {}).items():
         items.append("%s=%s" % (_q(k), _q(v)))
     for dev, fp in sorted((omemo or {}).items()):
         items.append("omemo-sid-%d=%s" % (dev, fp.lower()))
+    for dev, fp in sorted((pq or {}).items()):
+        items.append("pq-sid-%d=%s" % (dev, fp.lower()))
     if action or items:
         out += "?" + ";".join(([action] if action else []) + items)
     return out

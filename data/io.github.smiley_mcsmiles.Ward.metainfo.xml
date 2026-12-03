@@ -77,6 +77,15 @@
     <keyword>Messenger</keyword>
   </keywords>
   <releases>
+    <release version="1.1.1" date="2026-12-03">
+      <description>
+        <ul>
+          <li>Add PQ (urn:ward:pq:0) post-quantum end-to-end encryption (PQXDH with ML-KEM-1024 + X25519 + Ed25519 and Sparse Post-Quantum Ratchet) as the default primary protocol via native Rust library libward_pq, with OMEMO 2 and legacy OMEMO fallback</li>
+          <li>Add Preferred Encryption Protocol chooser in Preferences, PQ menu/trust dialog integration, pre-quantum warnings on new OMEMO/OMEMO 2 chats and requests, and support across all Linux/BSD/Flatpak/AppImage packages</li>
+          <li>Fix scroll bottom-stickiness under layout jitter and refine message entrance animations</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-11-29">
       <description>
         <p>Release 1.1.0</p>

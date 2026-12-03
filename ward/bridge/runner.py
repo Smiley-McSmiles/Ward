@@ -17,6 +17,14 @@ from .config import BridgeConfig, resolve_model_alias, thinking_modes_for
 log = logging.getLogger("ward.bridge")
 
 
+def _pre_quantum_label(proto: str) -> str:
+    if proto == "omemo2":
+        return "OMEMO 2"
+    if proto == "omemo":
+        return "OMEMO (0.3)"
+    return ""
+
+
 @dataclass
 class ChatState:
     harness: str
@@ -51,6 +59,7 @@ class BridgeRunner:
         self.states: dict[int, ChatState] = {}
         self.pending_approvals: list[PendingApproval] = []
         self._notified_keys: set[tuple[str, int, str]] = set()
+        self._preq_notified: set[tuple[int, str]] = set()
         self._recv_hid = core.messaging.connect("received", self._on_received)
         self._req_hid = 0
         if getattr(core, "requests", None) is not None and hasattr(core.requests, "connect"):
@@ -58,6 +67,10 @@ class BridgeRunner:
         self._muc_hid = 0
         if getattr(core, "muc", None) is not None and hasattr(core.muc, "connect"):
             self._muc_hid = core.muc.connect("invite", self._on_muc_invite)
+        self._preq_hid = 0
+        if hasattr(core, "connect"):
+            with contextlib.suppress(TypeError):
+                self._preq_hid = core.connect("pre-quantum-chat", self._on_pre_quantum_chat)
 
     def mark_mcp_reply(self, chat_id: int) -> None:
         st = self.states.get(chat_id)
@@ -67,10 +80,11 @@ class BridgeRunner:
     def close(self) -> None:
         for obj, hid in ((self.core.messaging, self._recv_hid),
                          (getattr(self.core, "requests", None), self._req_hid),
-                         (getattr(self.core, "muc", None), self._muc_hid)):
-            if obj is not None and hid and obj.handler_is_connected(hid):
+                         (getattr(self.core, "muc", None), self._muc_hid),
+                         (self.core, self._preq_hid)):
+            if obj is not None and hid and hasattr(obj, "handler_is_connected") and obj.handler_is_connected(hid):
                 obj.disconnect(hid)
-        self._recv_hid = self._req_hid = self._muc_hid = 0
+        self._recv_hid = self._req_hid = self._muc_hid = self._preq_hid = 0
         for p in self.pending_approvals:
             if p.future is not None and not p.future.done():
                 p.future.set_result(False)
@@ -113,6 +127,21 @@ class BridgeRunner:
         await self.core.messaging.send_text(chat, text)
 
     # ------------------------------------------------------------------ incoming invites / requests
+    def _on_pre_quantum_chat(self, _core, chat, jid: str, proto: str) -> None:
+        label = _pre_quantum_label(proto)
+        if not label:
+            return
+        bare = util.bare(jid)
+        acc_id = int(getattr(chat, "account_id", 0) or 0)
+        if (acc_id, bare) in self._preq_notified or (0, bare) in self._preq_notified:
+            return
+        self._preq_notified.add((acc_id, bare))
+        self._preq_notified.add((0, bare))
+        aio.spawn(self._notify_admin(
+            "Pre-quantum encryption warning: newly initiated chat with %s is using %s "
+            "(pre-quantum encryption instead of PQ)." % (bare, label)
+        ))
+
     def _on_requests_changed(self, _requests) -> None:
         aio.spawn(self._check_requests())
 
@@ -128,9 +157,19 @@ class BridgeRunner:
                     await self.core.accept_request(acc, req.jid)
                 continue
             self.pending_approvals.append(PendingApproval(kind="contact", target=req.jid, account_id=req.account_id))
-            await self._notify_admin(
-                "Pending contact request from %s. Reply !accept or !deny." % req.jid
-            )
+            label = _pre_quantum_label(str(getattr(req, "encryption", "") or ""))
+            if label:
+                bare = util.bare(req.jid)
+                self._preq_notified.add((req.account_id, bare))
+                self._preq_notified.add((0, bare))
+                await self._notify_admin(
+                    "Pending contact request from %s (Warning: using pre-quantum %s encryption instead of PQ). "
+                    "Reply !accept or !deny." % (req.jid, label)
+                )
+            else:
+                await self._notify_admin(
+                    "Pending contact request from %s. Reply !accept or !deny." % req.jid
+                )
 
     def _on_muc_invite(self, _muc, account, info: dict) -> None:
         room = util.bare(info.get("room", ""))
@@ -340,10 +379,11 @@ class BridgeRunner:
             reply = "Stopped the running `%s` turn." % st.harness if stopped else "Nothing is running right now."
         elif cmd == "status":
             running = bool(st.run_task and not st.run_task.done())
+            pq = bool(getattr(self.core, "pq", None) and self.core.pq.available)
             omemo = bool(self.core.omemo and self.core.omemo.available)
-            reply = "Harness: `%s` | Model: `%s` | Thinking: `%s` | Running: %s | OMEMO: %s" % (
+            reply = "Harness: `%s` | Model: `%s` | Thinking: `%s` | Running: %s | PQ: %s | OMEMO: %s" % (
                 st.harness, st.model or "default", st.thinking or "default",
-                "yes" if running else "no", "on" if omemo else "off")
+                "yes" if running else "no", "on" if pq else "off", "on" if omemo else "off")
         else:
             return
         await self.core.messaging.send_text(chat, reply)

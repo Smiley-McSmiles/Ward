@@ -64,6 +64,7 @@ class Core(GObject.Object):
         "cert-problem": (GObject.SignalFlags.RUN_LAST, None, (object, object)),   # account, CertInfo
         "online": (GObject.SignalFlags.RUN_LAST, None, (object, bool)),           # account, resumed
         "omemo-ready": (GObject.SignalFlags.RUN_LAST, None, ()),                  # Core.omemo is set (or failed)
+        "pre-quantum-chat": (GObject.SignalFlags.RUN_LAST, None, (object, str, str)),  # chat_or_none, jid, protocol
     }
 
     def __init__(self, settings: Settings | None = None, db: Database | None = None, connect: bool = True):
@@ -105,6 +106,13 @@ class Core(GObject.Object):
             self.pgp = PgpService(self)
         except Exception as e:
             log.info("OpenPGP unavailable: %s", e)
+        self.pq = None
+        try:
+            from .pq.service import PqService
+
+            self.pq = PqService(self)
+        except Exception as e:
+            log.info("Ward PQ unavailable: %s", e)
         self.accounts.connect("removed", lambda _a, acc: aio.spawn(self._account_removed(acc)))
         self._monitor: Any = None
         self._monitor_handler: int = 0
@@ -112,6 +120,8 @@ class Core(GObject.Object):
         self._dbus_sub: int = 0
         self._sleep_retry_source: int = 0
         self._shutting_down = False
+        self._prequantum_warned: set[tuple[int, str]] = set()
+        self.settings.connect("changed", self._on_setting_changed)
 
     @property
     def contacts(self):
@@ -122,6 +132,8 @@ class Core(GObject.Object):
         if self.started:
             return
         await aio.run_in_thread(self.db.open)
+        if self.pq is not None:
+            await self.pq.load_cache()
         await self.load_omemo()
         await self.accounts.load()
         await self.roster.contacts.load()
@@ -202,8 +214,11 @@ class Core(GObject.Object):
         self.muc.clear_timers()
         if self.omemo is not None:
             self.omemo.shutdown()
+        if self.pq is not None:
+            self.pq.shutdown()
         self.active_chat = None
         self.own_devices.clear()
+        self._prequantum_warned.clear()
         pending = [t for t in self._tasks if not t.done()]
         for t in pending:
             t.cancel()
@@ -275,7 +290,7 @@ class Core(GObject.Object):
         self.messaging.attach(s)
         self.muc.attach(s)
         self.calls.attach(s)
-        for svc in (self.omemo, self.pgp):
+        for svc in (self.omemo, self.pgp, self.pq):
             if svc is not None:
                 svc.attach(s)
         s.connect("online", lambda sess, resumed: self._track(aio.spawn(self._on_online(sess, resumed))))
@@ -315,7 +330,7 @@ class Core(GObject.Object):
         if not resumed:
             later += [("blocklist", lambda: self.roster.fetch_blocklist(session)),
                       ("profile", lambda: self.roster.fetch_own_profile(session))]
-        for name, svc in (("omemo", self.omemo), ("openpgp", self.pgp)):
+        for name, svc in (("omemo", self.omemo), ("pq", self.pq), ("openpgp", self.pgp)):
             if svc is not None:
                 later.append((name, functools.partial(svc.on_online, session, resumed)))
         later += [("history", lambda: self.history.on_online(session, resumed)),
@@ -359,6 +374,7 @@ class Core(GObject.Object):
         await self.accounts.remove(acc)
 
     async def _account_removed(self, acc: AccountItem) -> None:
+        self._prequantum_warned = {k for k in self._prequantum_warned if k[0] != acc.id}
         await self.chats.remove_account(acc.id)
         self.roster.drop_account(acc.id)
         await self.requests.drop_account(acc.id)
@@ -368,6 +384,8 @@ class Core(GObject.Object):
         self.own_devices.pop(acc.id, None)
         if self.omemo is not None:
             self.omemo.drop_account(acc.id)
+        if self.pq is not None:
+            self.pq.drop_account(acc.id)
         if self.pgp is not None:
             self.pgp.drop_account(acc.id)
 
@@ -470,17 +488,57 @@ class Core(GObject.Object):
         self.e2e.refresh(chat)
         return chat
 
+    def _on_setting_changed(self, _settings, key: str) -> None:
+        if key in ("encryption.protocol", "encryption.default", "encryption.legacy_omemo"):
+            for chat in self.chats.items():
+                self.e2e.refresh(chat)
+
+    def notify_pre_quantum(self, account_id: int, jid: str, protocol: str, chat=None) -> bool:
+        """Emit 'pre-quantum-chat' once per newly initiated pre-quantum contact or chat request."""
+        if protocol not in ("omemo", "omemo2"):
+            return False
+        bare = util.bare(jid)
+        key = (account_id, bare)
+        if key in self._prequantum_warned:
+            return False
+        if chat is None:
+            chat = self.chats.find(account_id, bare, "chat")
+        if chat is not None and chat.options.get("prequantum_warned"):
+            self._prequantum_warned.add(key)
+            return False
+        self._prequantum_warned.add(key)
+        if chat is not None:
+            chat.options["prequantum_warned"] = True
+            if self.db.is_open:
+                with contextlib.suppress(RuntimeError):
+                    asyncio.get_running_loop()
+                    self._track(aio.spawn(self.chats.save(chat, "options")))
+        self.emit("pre-quantum-chat", chat, bare, protocol)
+        return True
+
     async def accept_request(self, acc: AccountItem, jid: str) -> None:
+        bare = util.bare(jid)
+        req = self.requests.find(acc.id, bare)
         s = self.sessions.get(acc.id)
         if s is not None and s.online:
             c = self.roster.contacts.get(acc.id, jid)
             if c is None or not c.in_roster:
                 await self.roster.add_contact(s, jid)
             self.roster.accept(s, jid)
-        chat = self.chats.find(acc.id, util.bare(jid), "chat")
+        chat = self.chats.find(acc.id, bare, "chat")
         if chat is not None and chat.is_request:
             await self.chats.set_flags(chat, is_request=False)
+        proto = req.encryption if req is not None else ""
+        if not proto and chat is not None and self.db.is_open:
+            last = await self.db.fetchone(
+                "SELECT encryption FROM messages WHERE chat_id = ? AND outgoing = 0 ORDER BY id DESC LIMIT 1",
+                (chat.id,),
+            )
+            if last is not None and last["encryption"] in ("omemo", "omemo2"):
+                proto = last["encryption"]
         await self.requests.remove(acc.id, jid)
+        if proto in ("omemo", "omemo2"):
+            self.notify_pre_quantum(acc.id, bare, proto, chat=chat)
 
     async def decline_request(self, acc: AccountItem, jid: str, block: bool = False, spam: bool = False) -> None:
         s = self.sessions.get(acc.id)

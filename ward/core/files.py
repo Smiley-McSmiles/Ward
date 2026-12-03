@@ -254,7 +254,7 @@ class FileService(GObject.Object):
         tmp = None
         try:
             state, _reason = self.core.e2e.describe(chat)
-            encrypt = state in ("omemo", "omemo-legacy", "pgp")
+            encrypt = state in ("pq", "omemo", "omemo-legacy", "pgp")
             src = att.local_path
             key = iv = b""
             if encrypt:

@@ -117,6 +117,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.connect("notify::visible", self._on_focus)
         lifetime.watch(self.core.accounts.store, "items-changed", lambda *_: self._accounts_changed())
         lifetime.watch(self.core, "cert-problem", lambda _c, acc, info: self.show_certificate(acc, info))
+        lifetime.watch(self.core, "pre-quantum-chat",
+                       lambda _c, chat, jid, proto: self._on_pre_quantum_chat(chat, jid, proto))
         lifetime.watch(self.core.muc, "invite", lambda _m, acc, inv: self._on_invite(acc, inv))
         lifetime.watch(self.core, "session-added",
                        lambda _c, s: lifetime.watch(s.account, "notify::state", self._on_account_state))
@@ -133,8 +135,12 @@ class MainWindow(Adw.ApplicationWindow):
             self.app.calls_ui.start(chat, video)
 
     def _watch_omemo(self) -> None:
-        """Connect to the encryption service whenever it is there: at startup it is created while the window is
-        built (Core.load_omemo), so it may come after us."""
+        """Connect to the encryption services whenever they are there: at startup OMEMO is created while the
+        window is built (Core.load_omemo), so it may come after us."""
+        pq = getattr(self.core, "pq", None)
+        if pq is not None and not getattr(self, "_pq_watched", False):
+            self._pq_watched = True
+            lifetime.watch(pq, "new-devices", self._on_new_devices)
         if self._omemo_watched or self.core.omemo is None:
             return
         self._omemo_watched = True
@@ -456,6 +462,28 @@ class MainWindow(Adw.ApplicationWindow):
         if self.settings["encryption.new_device_notice"] == "notify":
             name = (chat.name if chat is not None else "") or jid
             self.app.notify_simple("new-devices-%s" % jid, _("New device"), _("%s added a new device") % name)
+
+    def _on_pre_quantum_chat(self, chat: ChatItem | None, jid: str, proto: str) -> None:
+        if self.get_display() is None:
+            return
+        proto_label = "OMEMO 2" if proto == "omemo2" else "OMEMO (0.3)"
+        name = (chat.name if chat is not None else "") or jid
+        who = "%s (%s)" % (name, jid) if name != jid else jid
+        body = _(
+            "This newly initiated chat with %(who)s is using %(proto)s, a pre-quantum encryption protocol. "
+            "Unlike PQ, messages encrypted with %(proto)s are not protected against future quantum decryption."
+        ) % {"who": who, "proto": proto_label}
+        responses = [("ok", _("OK"), "suggested")]
+        if chat is not None:
+            responses.insert(0, ("devices", _("Devices & Keys"), ""))
+
+        def on_resp(rid: str) -> None:
+            if rid == "devices" and chat is not None:
+                from .details import DetailsDialog
+
+                DetailsDialog(self, chat, "devices").present(self)
+
+        compat.alert(self, _("Pre-Quantum Encryption Warning"), body, responses, on_resp, default="ok", close="ok")
 
     def toast(self, text: str, button: str = "", action=None, timeout: int = 4) -> None:
         t = Adw.Toast(title=text, timeout=timeout)

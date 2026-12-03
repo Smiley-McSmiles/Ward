@@ -29,6 +29,7 @@ SYSLINKS=1
 MANDIR_OPT=""
 WARNINGS=""
 CALLS=""
+RUST_PKGS=""
 SRC=$(cd "$(dirname "$0")" && pwd)
 DESTDIR=${DESTDIR:-}
 APPID=io.github.smiley_mcsmiles.Ward
@@ -173,6 +174,16 @@ packages() {
         pkgin) CALLS="libnice gst-plugins1-base gst-plugins1-good gst-plugins1-bad" ;;
     esac
     if [ -n "$CALLS" ]; then OPT="$OPT $CALLS"; fi
+    case "$(pm_name)" in
+        apt-get) RUST_PKGS="cargo rustc gcc libc6-dev" ;;
+        dnf|zypper) RUST_PKGS="cargo rust gcc" ;;
+        pacman) RUST_PKGS="rust gcc" ;;
+        xbps-install) RUST_PKGS="rust cargo gcc" ;;
+        apk) RUST_PKGS="cargo rust gcc musl-dev" ;;
+        emerge) RUST_PKGS="dev-lang/rust" ;;
+        pkg|pkg_add|pkgin) RUST_PKGS="rust" ;;
+        *) RUST_PKGS="" ;;
+    esac
 }
 
 deps_hint() {
@@ -248,6 +259,12 @@ install_deps() {
     if ! install_pkgs $REQ; then
         for p in $REQ; do install_pkgs "$p" || warn "required package not available here: $p"; done
     fi
+    if need_pq_build && ! find_cargo >/dev/null 2>&1 && [ -n "$RUST_PKGS" ]; then
+        # shellcheck disable=SC2086
+        if ! install_pkgs $RUST_PKGS; then
+            for p in $RUST_PKGS; do install_pkgs "$p" >/dev/null 2>&1 || warn "Rust build package not available: $p"; done
+        fi
+    fi
     # one at a time: a recommended package missing from this release must not stop the others
     for p in $OPT; do install_pkgs "$p" >/dev/null 2>&1 || warn "optional package not available: $p"; done
     if ! calls_available; then
@@ -306,6 +323,93 @@ calls_reason() {
 
 typelib() { "$PY" -c "import gi; gi.require_version('$1', '$2')" 2>/dev/null; }
 
+pq_lib_name() {
+    case "$OS" in
+        Darwin) echo libward_pq.dylib ;;
+        *) echo libward_pq.so ;;
+    esac
+}
+
+find_cargo() {
+    for c in cargo "${HOME:-}/.cargo/bin/cargo" /usr/local/cargo/bin/cargo; do
+        [ -n "$c" ] || continue
+        case "$c" in
+            /*) [ -x "$c" ] && { echo "$c"; return 0; } ;;
+            *) have "$c" && { command -v "$c"; return 0; } ;;
+        esac
+    done
+    return 1
+}
+
+need_pq_build() {
+    [ -f "$SRC/rust/ward_pq/Cargo.toml" ] || return 1
+    libname=$(pq_lib_name)
+    [ -f "$SRC/ward/core/pq/$libname" ] && return 1
+    [ -f "$SRC/rust/ward_pq/target/release/$libname" ] && return 1
+    return 0
+}
+
+build_pq() {
+    libname=$(pq_lib_name)
+    dest_dir="$D$LIBDIR/ward/core/pq"
+    dest="$dest_dir/$libname"
+    if [ -f "$dest" ]; then
+        chmod 755 "$dest"
+        return 0
+    fi
+    [ -f "$SRC/rust/ward_pq/Cargo.toml" ] || return 0
+    prebuilt="$SRC/rust/ward_pq/target/release/$libname"
+    if [ "${WARD_PQ_PREBUILT:-0}" = "1" ] && [ -f "$prebuilt" ]; then
+        mkdir -p "$dest_dir"
+        cp "$prebuilt" "$dest"
+        chmod 755 "$dest"
+        return 0
+    fi
+    if CARGO=$(find_cargo); then
+        say "Building Ward PQ library ($libname)"
+        tmp_target=""
+        set -- build --release --locked
+        if [ -f "$SRC/rust/ward_pq/.cargo/config.toml" ] || [ -d "$SRC/rust/ward_pq/vendor" ]; then
+            set -- "$@" --offline
+        fi
+        if [ ! -w "$SRC/rust/ward_pq" ]; then
+            tmp_target=$(mktemp -d "${TMPDIR:-/tmp}/ward-pq-target.XXXXXX")
+            set -- "$@" "--target-dir=$tmp_target"
+        fi
+        if (cd "$SRC/rust/ward_pq" && "$CARGO" "$@"); then
+            built_dir="${tmp_target:-$SRC/rust/ward_pq/target}"
+            if [ -f "$built_dir/release/$libname" ]; then
+                mkdir -p "$dest_dir"
+                cp "$built_dir/release/$libname" "$dest"
+                chmod 755 "$dest"
+            else
+                [ -n "$tmp_target" ] && rm -rf "$tmp_target"
+                [ "${WARD_REQUIRE_PQ:-0}" = "1" ] && die "built library missing: $built_dir/release/$libname"
+                warn "built Ward PQ library not found; Ward PQ encryption will be unavailable"
+            fi
+        else
+            [ -n "$tmp_target" ] && rm -rf "$tmp_target"
+            if [ -f "$prebuilt" ] && [ "${WARD_REQUIRE_PQ:-0}" != "1" ]; then
+                mkdir -p "$dest_dir"
+                cp "$prebuilt" "$dest"
+                chmod 755 "$dest"
+                warn "cargo build failed; installed prebuilt $libname"
+            else
+                [ "${WARD_REQUIRE_PQ:-0}" = "1" ] && die "cargo build failed for rust/ward_pq"
+                warn "cargo build failed for rust/ward_pq; Ward PQ encryption will be unavailable"
+            fi
+        fi
+        [ -z "$tmp_target" ] || rm -rf "$tmp_target"
+    elif [ -f "$prebuilt" ]; then
+        mkdir -p "$dest_dir"
+        cp "$prebuilt" "$dest"
+        chmod 755 "$dest"
+    else
+        [ "${WARD_REQUIRE_PQ:-0}" = "1" ] && die "cargo is required to build rust/ward_pq"
+        warn "cargo not found; Ward PQ encryption will be unavailable"
+    fi
+}
+
 # missing_deps: what this machine lacks, without stopping at the first gap.  Sets MISSING_SYS (things the package
 # manager installs), MISSING_OMEMO (OMEMO libraries, fetched with pip) and MISSING (a list to show)
 missing_deps() {
@@ -344,6 +448,9 @@ missing_deps() {
         fi
     fi
     have gpg || have gpg2 || { MISSING_SYS=1; gap "GnuPG (OpenPGP encryption, optional)"; }
+    if need_pq_build && ! find_cargo >/dev/null 2>&1; then
+        MISSING_SYS=1; gap "Rust/Cargo (to compile Ward PQ encryption from rust/ward_pq)"
+    fi
 }
 
 # Before installing: say what is missing and, in a terminal (or with --yes), offer to install it
@@ -403,6 +510,16 @@ preflight() {
         say "OMEMO encryption: fetching it with pip"
     else
         say "OMEMO encryption: not installed yet - Ward offers to install it on first use (or: $0 --vendor)"
+    fi
+    libname=$(pq_lib_name)
+    if [ -f "$SRC/ward/core/pq/$libname" ] || [ -f "$SRC/rust/ward_pq/target/release/$libname" ]; then
+        say "Ward PQ encryption: library present ($libname)"
+    elif [ -f "$SRC/rust/ward_pq/Cargo.toml" ]; then
+        if CARGO=$(find_cargo); then
+            say "Ward PQ encryption: will build with $CARGO"
+        else
+            warn "cargo is missing (needed to build Ward PQ encryption from rust/ward_pq)"
+        fi
     fi
     if calls_available; then
         say "Calls: available (GStreamer WebRTC)"
@@ -567,6 +684,7 @@ mkdir -p "$D$LIBDIR"
 if [ -n "$keep_vendor" ]; then mv "$keep_vendor/vendor" "$D$LIBDIR/"; rmdir "$keep_vendor"; fi
 cp -R "$SRC/ward" "$D$LIBDIR/ward"
 find "$D$LIBDIR/ward" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
+build_pq
 if [ "$VENDOR" -ge 1 ]; then vendor; fi
 
 wrapper "$D$BINDIR/ward"

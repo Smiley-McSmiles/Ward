@@ -93,6 +93,16 @@ class DevicesDialog(BaseDialog):
         self.acc = acc
         self.jid = jid
         self.own = jid == acc.jid
+        pq = getattr(self.core, "pq", None)
+        pq_ok = pq is not None and pq.available
+        self.pq_group = None
+        self.pq_rows: list[Gtk.Widget] = []
+        if pq is not None:
+            self.pq_group = self.group(
+                _("Ward PQ devices (PQXDH + SPQR)"),
+                _("Post-quantum encrypted devices; compare fingerprints then mark the device as verified")
+                if pq_ok else _("Post-quantum backend (libward_pq) is not built"),
+            )
         self.omemo_group = self.group(_("OMEMO devices"),
                                       _("Compare fingerprints with what the other person's app shows, in person "
                                         "or on a call, then mark the device as verified"))
@@ -105,7 +115,7 @@ class DevicesDialog(BaseDialog):
             install.connect("activated", lambda *_: window.app.install_encryption(self.dialog))
             self.omemo_group.add(install)
         self.verify_group = self.group(_("Verify with a link"))
-        self.verify_group.set_visible(omemo_ok)
+        self.verify_group.set_visible(omemo_ok or pq_ok)
         entry = Adw.EntryRow(title=_("Paste an xmpp: link with fingerprints, or scan one"), show_apply_button=True)
         entry.connect("apply", lambda e: self._verify_link(e.get_text()))
         self.verify_group.add(entry)
@@ -154,14 +164,20 @@ class DevicesDialog(BaseDialog):
             imp = Adw.ActionRow(title=_("Import trust decisions…"), activatable=True)
             imp.connect("activated", lambda *_: self._import())
             tools.add(imp)
-        if not self.own and omemo_ok:
+        if not self.own and (omemo_ok or pq_ok):
             tools = self.group(_("Manage"))
             forget = Adw.ActionRow(title=_("Forget encryption keys…"), activatable=True,
-                                   subtitle=_("Delete the local OMEMO devices, trust decisions and sessions for "
+                                   subtitle=_("Delete the local devices, trust decisions and sessions for "
                                               "this contact"))
             forget.add_css_class("error")
             forget.connect("activated", lambda *_: self._forget_contact())
             tools.add(forget)
+        if self.own and pq_ok and not omemo_ok:
+            pq_tools = self.group(_("Manage Ward PQ"))
+            rst_pq = Adw.ActionRow(title=_("Reset Ward PQ identity…"), activatable=True,
+                                   subtitle=_("Start over with a new post-quantum identity"))
+            rst_pq.connect("activated", lambda *_: self._reset_pq_identity())
+            pq_tools.add(rst_pq)
         self._load_seq = 0
         self.refresh()
 
@@ -178,12 +194,14 @@ class DevicesDialog(BaseDialog):
 
     async def _load(self, seq: int) -> None:
         devices = None
-        session = None
+        pq_devices = None
+        session = self.core.sessions.get(self.acc.id)
         if self.core.omemo is not None and self.core.omemo.available:
-            s = self.core.sessions.get(self.acc.id)
-            if s is not None and s.online and self.core.omemo.ready(s):
-                session = s
-                devices = await self.core.omemo.devices(s, self.jid)
+            if session is not None and session.online and self.core.omemo.ready(session):
+                devices = await self.core.omemo.devices(session, self.jid)
+        pq = getattr(self.core, "pq", None)
+        if pq is not None and pq.available and session is not None:
+            pq_devices = await pq.list_devices(session, self.jid, refresh=session.online)
         if seq != self._load_seq or getattr(self, "_closed", True) or not hasattr(self, "omemo_group"):
             return
         keys = None
@@ -191,12 +209,30 @@ class DevicesDialog(BaseDialog):
             keys = await self.core.pgp.keys(self.acc.id, self.jid)
             if seq != self._load_seq or getattr(self, "_closed", True) or not hasattr(self, "pgp_group"):
                 return
+        if self.pq_group is not None:
+            for r in self.pq_rows:
+                lifetime.release(r)
+                self.pq_group.remove(r)
+            self.pq_rows = []
+            if pq is not None and pq.available:
+                if pq_devices:
+                    for d in sorted(pq_devices, key=lambda d: (not d.this_device, d.inactive, d.device_id)):
+                        row = self._device_row(d, session)
+                        self.pq_group.add(row)
+                        self.pq_rows.append(row)
+                else:
+                    row = Adw.ActionRow(
+                        title=_("No Ward PQ devices"),
+                        subtitle=_("Connect to see devices") if session is None else _("No PQ devices advertised"),
+                    )
+                    self.pq_group.add(row)
+                    self.pq_rows.append(row)
         for r in self.omemo_rows:
             lifetime.release(r)
             self.omemo_group.remove(r)
         self.omemo_rows = []
         if self.core.omemo is not None and self.core.omemo.available:
-            if session is not None and devices is not None:
+            if session is not None and session.online and devices is not None:
                 for d in sorted(devices, key=lambda d: (not d.this_device, d.inactive, d.device_id)):
                     row = self._device_row(d, session)
                     self.omemo_group.add(row)
@@ -279,7 +315,10 @@ class DevicesDialog(BaseDialog):
             fp_box.append(buttons)
         else:
             lbl = Adw.EntryRow(title=_("Name of this device"), text=d.label, show_apply_button=True)
-            lbl.connect("apply", lambda e: widgets.run(self.toasts, self.core.omemo.set_label(session, e.get_text())))
+            if d.kind == "pq":
+                lbl.connect("apply", lambda e: widgets.run(self.toasts, self.core.pq.set_label(session, e.get_text())))
+            else:
+                lbl.connect("apply", lambda e: widgets.run(self.toasts, self.core.omemo.set_label(session, e.get_text())))
             lb = Gtk.ListBox(css_classes=["boxed-list"])
             lb.append(lbl)
             fp_box.append(lb)
@@ -310,7 +349,10 @@ class DevicesDialog(BaseDialog):
     # ------------------------------------------------------------------ actions
     def _set_trust(self, session, d: DeviceItem, level: str) -> None:
         async def go():
-            await self.core.omemo.set_trust(session, self.jid, d.device_id, level)
+            if d.kind == "pq":
+                await self.core.pq.trust_device(session, self.jid, d.device_id, level)
+            else:
+                await self.core.omemo.set_trust(session, self.jid, d.device_id, level)
             for chat in self.core.chats.for_account(self.acc.id):
                 self.core.e2e.refresh(chat)
         widgets.run(self.toasts, go(), done=lambda _r: self.refresh())
@@ -320,11 +362,16 @@ class DevicesDialog(BaseDialog):
                     done=lambda _r: self.refresh())
 
     def _remove_device(self, session, d: DeviceItem) -> None:
+        def remove_coro():
+            if d.kind == "pq":
+                return self.core.pq.remove_own_device(session, d.device_id)
+            return self.core.omemo.remove_own_device(session, d.device_id)
+
         compat.alert(self.toasts, _("Remove this device?"),
                      _("It stops getting messages. If it is still in use, it adds itself again when it goes online."),
                      [("cancel", _("Cancel"), ""), ("remove", _("Remove"), "destructive")],
-                     lambda r: r == "remove" and widgets.run(self.toasts, self.core.omemo.remove_own_device(
-                         session, d.device_id), done=lambda _r: self.refresh()))
+                     lambda r: r == "remove" and widgets.run(self.toasts, remove_coro(),
+                                                             done=lambda _r: self.refresh()))
 
     def _remove_inactive(self) -> None:
         async def go():
@@ -372,6 +419,21 @@ class DevicesDialog(BaseDialog):
                        "Contacts will see a new device and have to approve it."),
                      [("cancel", _("Cancel"), ""), ("reset", _("Reset"), "destructive")], go)
 
+    def _reset_pq_identity(self) -> None:
+        def go(resp):
+            if resp != "reset":
+                return
+
+            async def job():
+                s = self.core.sessions.get(self.acc.id) or online_session(self.core, self.acc)
+                await self.core.pq.reset_identity(s)
+
+            widgets.run(self.toasts, job(), done=lambda _r: (self.toasts.add_toast(Adw.Toast(
+                title=_("New Ward PQ identity created"))), self.refresh()))
+        compat.alert(self.toasts, _("Reset Ward PQ identity?"),
+                     _("This deletes this device's post-quantum keys and sessions and creates a new identity."),
+                     [("cancel", _("Cancel"), ""), ("reset", _("Reset"), "destructive")], go)
+
     def _forget_contact(self) -> None:
         def go(resp):
             if resp != "forget":
@@ -379,7 +441,10 @@ class DevicesDialog(BaseDialog):
 
             async def job():
                 s = online_session(self.core, self.acc)
-                n = await self.core.omemo.forget_contact(s, self.jid)
+                n = await self.core.omemo.forget_contact(s, self.jid) if self.core.omemo is not None else 0
+                pq = getattr(self.core, "pq", None)
+                if pq is not None:
+                    n += await pq.forget_contact(s, self.jid)
                 if self.core.pgp is not None:
                     n += await self.core.pgp.forget_contact(self.acc.id, self.jid)
                 return n
@@ -387,19 +452,29 @@ class DevicesDialog(BaseDialog):
             widgets.run(self.toasts, job(), done=lambda _n: (self.toasts.add_toast(Adw.Toast(
                 title=_("Encryption keys forgotten"))), self.refresh()))
         compat.alert(self.toasts, _("Forget encryption keys?"),
-                     _("The local OMEMO devices, trust decisions and sessions for %s are deleted. The contact's "
+                     _("The local devices, trust decisions and sessions for %s are deleted. The contact's "
                        "current device list is fetched again the next time you write to them.") % self.jid,
                      [("cancel", _("Cancel"), ""), ("forget", _("Forget"), "destructive")], go)
 
     def _verify_link(self, text: str) -> None:
         u = urimod.parse_xmpp(text.strip())
-        if u is None or not u.omemo:
+        if u is None or (not u.omemo and not u.pq):
             self.error(_("This link has no fingerprints"))
             return
 
         async def go():
             s = online_session(self.core, self.acc)
-            return await self.core.omemo.verify_uri(s, u)
+            ok = bad = 0
+            if u.omemo and self.core.omemo is not None:
+                o, b = await self.core.omemo.verify_uri(s, u)
+                ok += o
+                bad += b
+            pq = getattr(self.core, "pq", None)
+            if u.pq and pq is not None:
+                o, b = await pq.verify_uri(s, u)
+                ok += o
+                bad += b
+            return ok, bad
 
         def done(res):
             ok, bad = res
@@ -413,7 +488,19 @@ class DevicesDialog(BaseDialog):
     def _share(self) -> None:
         async def go():
             s = online_session(self.core, self.acc)
-            return await self.core.omemo.verification_uri(s)
+            omemo_fps = {}
+            pq_fps = {}
+            if self.core.omemo is not None and self.core.omemo.available:
+                u = urimod.parse_xmpp(await self.core.omemo.verification_uri(s))
+                if u is not None:
+                    omemo_fps = u.omemo
+            pq = getattr(self.core, "pq", None)
+            if pq is not None and pq.available:
+                with contextlib.suppress(Exception):
+                    u_pq = urimod.parse_xmpp(await pq.verification_uri(s))
+                    if u_pq is not None:
+                        pq_fps = u_pq.pq
+            return urimod.build_xmpp(s.jid, omemo=omemo_fps, pq=pq_fps)
         widgets.run(self.toasts, go(), done=lambda link: share_dialog(self.toasts, _("Verify this device"), link))
 
     def _import_pgp(self) -> None:

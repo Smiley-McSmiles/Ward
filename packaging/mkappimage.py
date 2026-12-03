@@ -150,6 +150,9 @@ class Bundle:
         shutil.rmtree(os.path.join(self.usr, "lib", "ward"))
         os.unlink(os.path.join(self.usr, "bin", "ward"))
         shutil.rmtree(os.path.join(self.usr, "lib", "systemd"), ignore_errors=True)
+        for f in self._files(os.path.join(self.site, "ward")):
+            if f.endswith(".so"):
+                self.elves.add(f)
 
     # ------------------------------------------------------------------ GTK, GStreamer and their modules
     def typelibs(self) -> None:
