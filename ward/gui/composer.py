@@ -242,7 +242,8 @@ class Composer(Gtk.Box):
             self._focus_idle = 0
         self.cancel(clear=False)
         self.chat = chat
-        self.set_encryption_class("enc-omemo")
+        if chat is None:
+            self.set_encryption_class("enc-omemo")
         self._loading = True
         self.buffer.set_text(chat.draft if chat is not None else "")
         self._loading = False
