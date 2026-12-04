@@ -71,8 +71,12 @@ def _apply() -> None:
             "}\n"
             ".bubbles .message-row.outgoing.enc-flash.%s .message-content {\n"
             "  animation: bubble-fade-%s 2.5s ease-out forwards;\n"
-            "}"
-            % (cls, c, cls, c, cls, cls)
+            "}\n"
+            "button.send-button.%s { background-color: %s; color: #ffffff; }\n"
+            "button.send-button.%s:hover { background-color: shade(%s, 1.08); color: #ffffff; }\n"
+            "button.send-button.%s:active { background-color: shade(%s, 0.92); color: #ffffff; }\n"
+            "button.send-button.%s:disabled { background-color: alpha(%s, 0.50); color: alpha(#ffffff, 0.78); }"
+            % (cls, c, cls, c, cls, cls, cls, c, cls, c, cls, c, cls, c)
         )
     new_css = "\n".join(css)
     if new_css != _last_dynamic_css:

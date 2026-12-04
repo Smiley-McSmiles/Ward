@@ -164,7 +164,7 @@ class Composer(Gtk.Box):
                                            valign=Gtk.Align.CENTER, tooltip_text=_("Emoji"))
         widgets.emoji_button(self.emoji_button, self.settings, self._insert)
         box.append(self.emoji_button)
-        self.send_button = Gtk.Button(icon_name="ward-send-symbolic", css_classes=["suggested-action", "circular"],
+        self.send_button = Gtk.Button(icon_name="ward-send-symbolic", css_classes=["suggested-action", "circular", "send-button"],
                                       valign=Gtk.Align.CENTER, sensitive=False, tooltip_text=_("Send"))
         self.send_button.connect("clicked", lambda *_: self.send())
         row.append(self.send_button)
@@ -242,6 +242,7 @@ class Composer(Gtk.Box):
             self._focus_idle = 0
         self.cancel(clear=False)
         self.chat = chat
+        self.set_encryption_class("enc-omemo")
         self._loading = True
         self.buffer.set_text(chat.draft if chat is not None else "")
         self._loading = False
@@ -253,6 +254,12 @@ class Composer(Gtk.Box):
     def save_draft(self) -> None:
         if self.chat is not None and self.editing is None:
             self.core.chats.set_draft(self.chat, self._text())
+
+    def set_encryption_class(self, enc_cls: str) -> None:
+        for c in ("enc-plain", "enc-omemo", "enc-pq"):
+            self.send_button.remove_css_class(c)
+        if enc_cls in ("enc-plain", "enc-omemo", "enc-pq"):
+            self.send_button.add_css_class(enc_cls)
 
     def grab_focus_text(self) -> bool:
         self._focus_idle = 0

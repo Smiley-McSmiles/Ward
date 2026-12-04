@@ -1027,6 +1027,12 @@ class ConversationView(Gtk.Box):
         title = _(ENC_TITLES.get(chat.encryption_state or "omemo", "Encryption"))
         self.enc_button.set_tooltip_text("%s%s" % (title, ("\n" + chat.encryption_reason)
                                                    if chat.encryption_reason else ""))
+        e2e = getattr(self.core, "e2e", None)
+        meth = e2e.method(chat) if e2e is not None else "omemo"
+        enc_cls = "enc-plain" if (meth == "none" or chat.encryption_state == "plain") else (
+            "enc-pq" if meth == "pq" else "enc-omemo"
+        )
+        self.composer.set_encryption_class(enc_cls)
         self.resync_button.set_sensitive(chat is not None)
 
     def _update_banner(self) -> None:
