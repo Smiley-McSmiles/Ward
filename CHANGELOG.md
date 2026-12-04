@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.2.0 (2026-12-04)
+
+Ward 1.2.0 makes **Bubbles** the default message layout, adds customizable encryption-based bubble colors with a smooth fade-out animation for sent messages, eliminates the 1-frame scroll/snap stutter on encrypted message sends, and preserves kinetic scroll momentum in large chats.
+
+### Message Bubble Colors & Default Layout
+
+- Make **Bubbles** (`appearance.layout = "bubbles"`) the default message layout.
+- Add configurable encryption bubble colors under **Preferences → Appearance → Colours** (`appearance.bubble_color_plain` defaulting to `#e01b24` Red, `appearance.bubble_color_omemo` defaulting to `#3a944a` Green, and `appearance.bubble_color_pq` defaulting to `#3584e4` Blue) with native `Gtk.ColorDialogButton` color pickers and reset-to-default buttons.
+- Keep received bubbles tinted with their encryption color, while newly sent outgoing bubbles start in the encryption color and smoothly fade over 2.5 seconds (`@keyframes bubble-fade-*`) into a neutral Adwaita gray (`alpha(@window_fg_color, 0.09)`).
+
+### Scroll, Animation & Rendering Fixes
+
+- Eliminate the 1-frame scroll jump/stutter when encrypted outgoing messages transition from `Pending` (`🕒`) to `Sent` (`🔒 ✓`) / `Delivered` / `Read`:
+  - Include `"encryption"` in `MessageRow._changed()`'s in-place meta update set and apply `.message-meta` on the reserved pending lock icon slot so `ChatService._transmit()` never triggers a full row rebuild or CSS layout resize.
+  - Guard `Gtk.ListView.scroll_to()` in `ConversationView.scroll_to_bottom()` via `_scroll_list_to_bottom_if_needed()` so already-bound rows at the bottom do not arm a stale `GtkListBase` scroll anchor.
+  - Replace mid-animation `Gtk.Revealer` rebuilds and `opacity: 0` pending states with uninterrupted `msg-enter` keyframe slides and fixed `14x14` `Gtk.Overlay` status icons.
+- Preserve kinetic scroll deceleration in long chats by tightening `_on_scrolled()`'s older-history pagination trigger (`adj.get_value() < min(160.0, adj.get_page_size() * 0.2)`).
+
 ## v1.1.1 (2026-12-03)
 
 Ward 1.1.1 introduces **PQ** (`urn:ward:pq:0`), Ward's default post-quantum end-to-end encryption protocol powered by a native Rust cryptographic library (`libward_pq.so`), with automatic fallback to OMEMO 2 and legacy OMEMO when peers do not advertise PQ, alongside conversation bottom-snapping and message-entrance animation refinements.

@@ -14,7 +14,8 @@ _base: Gtk.CssProvider | None = None
 _dynamic: Gtk.CssProvider | None = None
 _custom: Gtk.CssProvider | None = None
 _last_dynamic_css: str | None = None
-_state = {"accent": "system", "scale": 100, "font": "", "code_font": "", "spacing": "normal", "shape": "circle"}
+_state = {"accent": "system", "scale": 100, "font": "", "code_font": "", "spacing": "normal", "shape": "circle",
+          "bubble_plain": "#e01b24", "bubble_omemo": "#3a944a", "bubble_pq": "#3584e4"}
 
 
 def _load(provider: Gtk.CssProvider, css: str) -> None:
@@ -60,6 +61,19 @@ def _apply() -> None:
     css.append(".message-text { line-height: %.2f; }" % lh)
     if _state["shape"] == "rounded":
         css.append("avatar { border-radius: 22%; }")
+    for cls, key in (("enc-plain", "bubble_plain"), ("enc-omemo", "bubble_omemo"), ("enc-pq", "bubble_pq")):
+        c = _state[key]
+        css.append(
+            ".bubbles .message-row:not(.outgoing).%s .message-content { background-color: alpha(%s, 0.14); }\n"
+            "@keyframes bubble-fade-%s {\n"
+            "  0%% { background-color: alpha(%s, 0.36); }\n"
+            "  100%% { background-color: alpha(@window_fg_color, 0.09); }\n"
+            "}\n"
+            ".bubbles .message-row.outgoing.enc-flash.%s .message-content {\n"
+            "  animation: bubble-fade-%s 2.5s ease-out forwards;\n"
+            "}"
+            % (cls, c, cls, c, cls, cls)
+        )
     new_css = "\n".join(css)
     if new_css != _last_dynamic_css:
         _last_dynamic_css = new_css
@@ -74,7 +88,10 @@ def set_accent(name: str) -> None:
 def set_appearance(settings) -> None:
     _state.update(accent=settings["appearance.accent"], scale=settings["appearance.text_scale"],
                   font=settings["appearance.message_font"], code_font=settings["appearance.code_font"],
-                  spacing=settings["appearance.line_spacing"], shape=settings["appearance.avatar_shape"])
+                  spacing=settings["appearance.line_spacing"], shape=settings["appearance.avatar_shape"],
+                  bubble_plain=settings["appearance.bubble_color_plain"],
+                  bubble_omemo=settings["appearance.bubble_color_omemo"],
+                  bubble_pq=settings["appearance.bubble_color_pq"])
     _apply()
     sm = Adw.StyleManager.get_default()
     scheme = {"light": Adw.ColorScheme.FORCE_LIGHT, "dark": Adw.ColorScheme.FORCE_DARK}.get(

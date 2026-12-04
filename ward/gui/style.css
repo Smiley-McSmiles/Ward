@@ -32,7 +32,7 @@
 .presence-dot.offline { background-color: transparent; border-color: transparent; }
 
 /* ---------------------------------------------------------------- conversation */
-.message-list { background: none; }
+.message-list { background: none; padding-bottom: 14px; }
 .message-list > row { padding: 0; background: none; }
 .message-list > row:hover { background: none; }
 .message-row { padding: 2px 12px; }
@@ -42,12 +42,12 @@
 .message-row.highlight { background-color: alpha(@warning_color, 0.12); }
 .message-row.mention { background-color: alpha(@accent_bg_color, 0.07); }
 @keyframes msg-enter {
-  from { opacity: 0; transform: translateY(24px); }
+  from { opacity: 1; transform: translateY(16px); }
   to   { opacity: 1; transform: translateY(0px); }
 }
 .message-row.animate-enter {
   animation-name: msg-enter;
-  animation-duration: 380ms;
+  animation-duration: 220ms;
   animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
   animation-fill-mode: both;
 }
@@ -71,7 +71,7 @@
   background-color: @card_bg_color; border-radius: 14px; padding: 6px 10px;
   box-shadow: 0 1px 2px alpha(black, 0.08);
 }
-.bubbles .message-row.outgoing .message-content { background-color: alpha(@accent_bg_color, 0.18); }
+.bubbles .message-row.outgoing .message-content { background-color: alpha(@window_fg_color, 0.09); }
 /* compact layout: IRC-like */
 .compact .message-row { padding-top: 0; padding-bottom: 0; }
 

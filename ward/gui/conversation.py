@@ -807,7 +807,7 @@ class ConversationView(Gtk.Box):
             if self._mark_read_key != key:
                 self._mark_read_key = key
                 self.core.set_active_chat(self.chat)
-        if adj.get_value() < adj.get_page_size() * 0.6 and self.ml is not None and self.ml.has_older and \
+        if adj.get_value() < min(160.0, adj.get_page_size() * 0.2) and self.ml is not None and self.ml.has_older and \
                 not self._loading_older:
             widgets.run(self, self._load_older())
 
@@ -900,6 +900,16 @@ class ConversationView(Gtk.Box):
         self._settle_idle = 0
         return self._settle_bottom()
 
+    def _scroll_list_to_bottom_if_needed(self) -> None:
+        if self.ml is None:
+            return
+        n = self.ml.store.get_n_items()
+        if not n:
+            return
+        newest = self.ml.store.get_item(n - 1)
+        if newest is not None and (self.vadj.get_upper() <= 0 or newest.id not in self.rows or not self._at_bottom()):
+            self.list.scroll_to(n - 1, Gtk.ListScrollFlags.NONE, None)
+
     def scroll_to_bottom(self, force: bool = False) -> bool:
         self._scroll_idle = 0
         if not hasattr(self, "vadj"):
@@ -908,16 +918,15 @@ class ConversationView(Gtk.Box):
         self._stick = True
         self._set_new_msg_pill(0)
         self._auto_until = GLib.get_monotonic_time() + 600_000     # covers 240ms animation + measurement settle
-        n = self.ml.store.get_n_items() if self.ml is not None else 0
         target = max(0.0, self.vadj.get_upper() - self.vadj.get_page_size())
         # Set vadj BEFORE list.scroll_to: in GTK 4, vadj.set_value() fires adjustment_value_changed_cb which
         # cancels a pending GtkListBase scroll_to anchor if called afterward.
         self._set_vadj(target)
-        if n:
-            self.list.scroll_to(n - 1, Gtk.ListScrollFlags.NONE, None)
+        self._scroll_list_to_bottom_if_needed()
         self._set_jump(False)
-        for delay in (60, 180, 320):
-            self._settle_sources.append(GLib.timeout_add(delay, self._settle_bottom))
+        self._queue_settle_bottom()
+        # One final post-animation settle check instead of 60ms/180ms mid-animation snaps
+        self._settle_sources.append(GLib.timeout_add(400, self._settle_bottom))
         return False
 
     def _settle_bottom(self) -> bool:
@@ -931,11 +940,7 @@ class ConversationView(Gtk.Box):
             if abs(self.vadj.get_value() - target) > 0.5:
                 self._layout_until = max(self._layout_until, GLib.get_monotonic_time() + 300_000)
                 self._set_vadj(target)
-            if self.ml is not None:
-                n = self.ml.store.get_n_items()
-                newest = self.ml.store.get_item(n - 1) if n else None
-                if newest is not None and (newest.id not in self.rows or not self._at_bottom()):
-                    self.list.scroll_to(n - 1, Gtk.ListScrollFlags.NONE, None)
+            self._scroll_list_to_bottom_if_needed()
             self._set_jump(False)
         return False
 

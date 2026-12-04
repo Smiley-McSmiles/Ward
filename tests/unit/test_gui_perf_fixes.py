@@ -313,8 +313,21 @@ class GuiPerfFixesTests(unittest.TestCase):
         self.assertFalse(row.row.has_css_class("highlight"))
         self.assertEqual(build_calls, 1)
 
-        # Status progression (PENDING -> SENT -> DELIVERED -> READ) updates icons in-place
-        for st in (STATUS_SENT, STATUS_DELIVERED, STATUS_READ):
+        # Outgoing pending message already reserves the lock icon with its final CSS class, so
+        # ChatService._transmit() setting encryption="pq" + status=STATUS_SENT updates in place without rebuilding.
+        lock_widget = row._lock_icon
+        self.assertIsNotNone(lock_widget)
+        self.assertTrue(lock_widget.has_css_class("message-meta"))
+        self.assertEqual(lock_widget.get_opacity(), 0.0)
+        m.update(encryption="pq", status=STATUS_SENT)
+        _pump_idle()
+        self.assertEqual(build_calls, 1)
+        self.assertIs(row._col, body_widget)
+        self.assertIs(row._lock_icon, lock_widget)
+        self.assertEqual(lock_widget.get_opacity(), 1.0)
+
+        # Status progression (SENT -> DELIVERED -> READ) updates icons in-place
+        for st in (STATUS_DELIVERED, STATUS_READ):
             m.status = st
             _pump_idle()
         self.assertEqual(build_calls, 1)
@@ -761,8 +774,49 @@ class GuiPerfFixesTests(unittest.TestCase):
         row.bind(msg, None)
         msg.body = "edited"
         row.animate_in()
+        self.assertFalse(row.row.has_css_class("animate-pending"))
+        self.assertTrue(row.row.has_css_class("animate-enter"))
+        self.assertNotEqual(row._reveal_idle, 0)
+        # Sent-message status update mid-animation must be deferred until the animation ends
+        msg.status = STATUS_SENT
+        _pump_idle()
+        self.assertTrue(row._rebuild_queued)
+        self.assertTrue(row._animating)
+        row._reveal_content()
+        self.assertFalse(row._animating)
         self.assertNotEqual(row._rebuild_idle, 0)
+        _pump_idle()
+        self.assertFalse(row._rebuild_queued)
         row.unbind()
+
+        # Outgoing status transitions (Sending -> Sent -> Delivered -> Read) reuse the exact same _col, _lock_icon,
+        # and _status_icon overlay without ever destroying or rebuilding the bubble
+        for layout_name in ("bubbles", "cozy"):
+            self.settings["appearance.layout"] = layout_name
+            out_msg = MessageItem(
+                id=22, chat_id=1, timestamp=1_700_000_000_000, direction=1, status=STATUS_PENDING, body="out",
+            )
+            with mock.patch.object(row, "_build", wraps=row._build) as build_spy:
+                row.bind(out_msg, None)
+                self.assertEqual(build_spy.call_count, 1)
+                col_widget = row._col
+                lock_widget = row._lock_icon
+                status_overlay = row._status_icon
+                self.assertIsNotNone(lock_widget)
+                self.assertIsNotNone(status_overlay)
+                out_msg.update(encryption="pq", status=STATUS_SENT, error="")
+                _pump_idle()
+                for st in (STATUS_DELIVERED, STATUS_READ):
+                    out_msg.status = st
+                    _pump_idle()
+                    self.assertIs(row._col, col_widget)
+                    self.assertIs(row._lock_icon, lock_widget)
+                    self.assertIs(row._status_icon, status_overlay)
+                    self.assertEqual(status_overlay._current_status, st)
+                    self.assertEqual(status_overlay._status_icons[st].get_opacity(), 1.0)
+                self.assertEqual(build_spy.call_count, 1)
+                self.assertTrue(status_overlay._status_icons[STATUS_READ].has_css_class("trust-trusted"))
+                row.unbind()
         self.assertEqual(row._rebuild_idle, 0)
         self.assertEqual(row._reveal_idle, 0)
 
@@ -834,6 +888,14 @@ class GuiPerfFixesTests(unittest.TestCase):
         order.clear()
         view.scroll_to_bottom()
         self.assertEqual(order, ["vadj", "scroll_to:5"])
+
+        # When the newest item is already bound in view.rows and vadj is at the bottom, scroll_to_bottom must NOT
+        # arm a GtkListBase scroll_to anchor (which snaps vadj back by one row height on the next layout pass).
+        view.rows[m6.id] = object()
+        order.clear()
+        view.scroll_to_bottom()
+        self.assertEqual(order, ["vadj"])
+        view.rows.pop(m6.id, None)
 
         # Explicit upward wheel scroll immediately unsticks once away from bottom
         view._on_user_wheel(None, 0.0, -1.0)

@@ -66,6 +66,10 @@ class MessageRow(Gtk.Box):
         self._dirty_meta = False
         self._dirty_reactions = False
         self._dirty_reply = False
+        self._animating = False
+        self._pending_anim = False
+        self._anim_waits = 0
+        self._tick_id = 0
         self._layout = ""
         self._col: Gtk.Box | None = None
         self._meta_container: Gtk.Box | None = None
@@ -80,7 +84,7 @@ class MessageRow(Gtk.Box):
         self._att_pics: list[Gtk.Picture] = []
         # the content is wrapped so a newly sent or received message can slide up into its place
         self.reveal = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.NONE, transition_duration=200,
-                                   overflow=Gtk.Overflow.HIDDEN)
+                                   overflow=Gtk.Overflow.VISIBLE)
         self.reveal.connect("notify::child-revealed", self._on_revealed)
         self.content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.reveal.set_child(self.content)
@@ -108,6 +112,7 @@ class MessageRow(Gtk.Box):
         # rows are recycled: always start visible and without a transition from the previous message
         self.reveal.set_transition_type(Gtk.RevealerTransitionType.NONE)
         self.reveal.set_reveal_child(True)
+        self.row.remove_css_class("animate-pending")
         self.row.remove_css_class("animate-enter")
         self.msg = msg
         for prop in ("body", "edited", "retracted", "status", "error", "reactions-rev", "attachments-rev",
@@ -127,6 +132,9 @@ class MessageRow(Gtk.Box):
         self._meta_container = None
         self._meta_anchor = None
         self._bubbles_meta = None
+        self._lock_icon: Gtk.Image | None = None
+        self._status_icon: Gtk.Widget | None = None
+        self._lock_kind = ""
         self._reactions_widget = None
         self._failed_widget = None
         self._reply_author_lbl = None
@@ -155,6 +163,20 @@ class MessageRow(Gtk.Box):
         if self._reveal_idle:
             GLib.source_remove(self._reveal_idle)
             self._reveal_idle = 0
+        if getattr(self, "_flash_timer", 0):
+            GLib.source_remove(self._flash_timer)
+            self._flash_timer = 0
+        if getattr(self, "_tick_id", 0) and hasattr(self, "row"):
+            self.row.remove_tick_callback(self._tick_id)
+            self._tick_id = 0
+        self._animating = False
+        self._pending_anim = False
+        self._anim_waits = 0
+        self._tick_id = 0
+        if hasattr(self, "row"):
+            self.row.remove_css_class("animate-pending")
+            self.row.remove_css_class("animate-enter")
+            self.row.remove_css_class("enc-flash")
         self.msg = None
 
     def update_selection(self) -> None:
@@ -179,7 +201,7 @@ class MessageRow(Gtk.Box):
 
     def _can_update_meta_in_place(self) -> bool:
         m = self.msg
-        if m is None or m.kind in ("status", "call") or m.retracted or self._layout == "compact":
+        if m is None or m.kind in ("status", "call") or m.retracted:
             return False
         failed_now = bool(m.status == STATUS_FAILED and m.outgoing)
         return not failed_now and not self._showing_failed
@@ -195,14 +217,151 @@ class MessageRow(Gtk.Box):
                 self._layout != "compact" and bool(m.reply_to) and
                 self._reply_author_lbl is not None and self._reply_text_lbl is not None)
 
+    def _apply_lock_icon(self, icon: Gtk.Image, m: MessageItem) -> None:
+        if icon.get_pixel_size() != 14:
+            icon.set_pixel_size(14)
+        if m.encryption:
+            if icon.get_opacity() != 1.0:
+                icon.set_opacity(1.0)
+            if icon.get_icon_name() != "ward-lock-symbolic":
+                icon.set_from_icon_name("ward-lock-symbolic")
+            if not icon.has_css_class("message-meta"):
+                icon.add_css_class("message-meta")
+            if icon.has_css_class("lock-off"):
+                icon.remove_css_class("lock-off")
+            want_trust = ("trust-" + m.trust) if m.trust in ("undecided", "distrusted") else ""
+            for cls in ("trust-undecided", "trust-distrusted"):
+                if cls == want_trust:
+                    if not icon.has_css_class(cls):
+                        icon.add_css_class(cls)
+                elif icon.has_css_class(cls):
+                    icon.remove_css_class(cls)
+            trust = {"verified": _("from a verified device"), "trusted": _("from a trusted device"),
+                     "undecided": _("from a device you haven't decided about"),
+                     "distrusted": _("from a distrusted device")}.get(m.trust, "")
+            tip = (_("Kept on this device only: you have no other device that can read it")
+                   if m.extra.get("local_only")
+                   else ("%s %s" % (_("Encrypted with %s") % ENC_NAMES.get(m.encryption, m.encryption),
+                                    trust)).strip())
+            if icon.get_tooltip_text() != tip:
+                icon.set_tooltip_text(tip)
+        elif m.extra.get("unencrypted"):
+            if icon.get_opacity() != 1.0:
+                icon.set_opacity(1.0)
+            for cls in ("message-meta", "trust-undecided", "trust-distrusted"):
+                if icon.has_css_class(cls):
+                    icon.remove_css_class(cls)
+            if icon.get_icon_name() != "ward-lock-open-symbolic":
+                icon.set_from_icon_name("ward-lock-open-symbolic")
+            if not icon.has_css_class("lock-off"):
+                icon.add_css_class("lock-off")
+            tip = _("Not encrypted")
+            if icon.get_tooltip_text() != tip:
+                icon.set_tooltip_text(tip)
+        else:
+            # Reserved invisible slot for an outgoing encrypted message while still STATUS_PENDING
+            if icon.get_icon_name() != "ward-lock-symbolic":
+                icon.set_from_icon_name("ward-lock-symbolic")
+            if not icon.has_css_class("message-meta"):
+                icon.add_css_class("message-meta")
+            if icon.get_opacity() != 0.0:
+                icon.set_opacity(0.0)
+
+    def _build_status_stack(self, m: MessageItem) -> Gtk.Overlay:
+        # Use a fixed 14x14 Gtk.Overlay toggling child opacity instead of Gtk.Stack/set_from_icon_name,
+        # so Sent -> Delivered -> Read never triggers gtk_widget_queue_resize() on GtkListView.
+        overlay = Gtk.Overlay()
+        overlay.set_size_request(14, 14)
+        base = Gtk.Box()
+        base.set_size_request(14, 14)
+        overlay.set_child(base)
+        icons: dict[int, Gtk.Image] = {}
+        for st, (icon_name, _tip) in STATUS_ICON.items():
+            img = Gtk.Image.new_from_icon_name(icon_name)
+            img.set_pixel_size(14)
+            img.add_css_class("message-meta")
+            if st == STATUS_READ:
+                img.add_css_class("trust-trusted")
+            elif st == STATUS_FAILED:
+                img.add_css_class("trust-distrusted")
+            img.set_opacity(1.0 if st == m.status else 0.0)
+            overlay.add_overlay(img)
+            icons[st] = img
+        overlay._status_icons = icons
+        overlay._current_status = m.status
+        if m.status in STATUS_ICON:
+            overlay.set_tooltip_text(_(STATUS_ICON[m.status][1]))
+        return overlay
+
+    def _apply_status_icon(self, overlay: Gtk.Widget, m: MessageItem) -> None:
+        icons = getattr(overlay, "_status_icons", None)
+        if icons is None:
+            return
+        prev = getattr(overlay, "_current_status", None)
+        if prev == m.status:
+            return
+        if prev in icons:
+            icons[prev].set_opacity(0.0)
+        if m.status in icons:
+            icons[m.status].set_opacity(1.0)
+            overlay.set_tooltip_text(_(STATUS_ICON[m.status][1]))
+        overlay._current_status = m.status
+
+    def _want_lock_kind(self, m: MessageItem) -> str:
+        if m.encryption:
+            return "enc"
+        if m.extra.get("unencrypted"):
+            return "open"
+        if m.outgoing:
+            return "enc"
+        return ""
+
+    def _enc_css_class(self, m: MessageItem) -> str:
+        enc = m.encryption
+        if not enc and m.outgoing and not m.extra.get("unencrypted") and self.view.chat is not None:
+            e2e = getattr(self.view.core, "e2e", None)
+            enc = e2e.method(self.view.chat) if e2e is not None else getattr(self.view.chat, "encryption_state", "")
+        if enc in ("pq", "pqxdh", "spqr"):
+            return "enc-pq"
+        if enc in ("omemo", "omemo2", "omemo-legacy"):
+            return "enc-omemo"
+        return "enc-plain"
+
+    def _apply_enc_css_class(self, m: MessageItem) -> None:
+        want = self._enc_css_class(m)
+        for cls in ("enc-plain", "enc-omemo", "enc-pq"):
+            if cls == want:
+                if not self.row.has_css_class(cls):
+                    self.row.add_css_class(cls)
+            elif self.row.has_css_class(cls):
+                self.row.remove_css_class(cls)
+
     def _update_meta_in_place(self) -> None:
         m = self.msg
         if m is None or self._meta_container is None:
             return
+        self._apply_enc_css_class(m)
         now_edited = bool(m.edited)
+        want_lock = self._want_lock_kind(m)
+        want_status = bool(m.outgoing and m.status in STATUS_ICON)
+        can_reuse = (
+            now_edited == self._showing_edited
+            and want_lock == self._lock_kind
+            and (not want_lock or self._lock_icon is not None)
+            and want_status == (self._status_icon is not None)
+        )
+        if can_reuse:
+            if self._lock_icon is not None:
+                self._apply_lock_icon(self._lock_icon, m)
+            if self._status_icon is not None:
+                self._apply_status_icon(self._status_icon, m)
+            return
         if now_edited != self._showing_edited:
             self.view._layout_changing()
             self._showing_edited = now_edited
+        self._lock_icon = None
+        self._status_icon = None
+        self._lock_kind = ""
         anchor = self._meta_anchor
         child = anchor.get_next_sibling() if anchor is not None else self._meta_container.get_first_child()
         while child is not None:
@@ -243,7 +402,7 @@ class MessageRow(Gtk.Box):
         if prop == "selected":
             self.update_selection()
             return
-        if prop in ("status", "trust", "edited", "error") and self._can_update_meta_in_place():
+        if prop in ("status", "trust", "edited", "error", "encryption") and self._can_update_meta_in_place():
             self._dirty_meta = True
         elif prop == "reactions-rev" and self._can_update_reactions_in_place():
             self._dirty_reactions = True
@@ -259,6 +418,10 @@ class MessageRow(Gtk.Box):
         if not hasattr(self, "msg"):
             return False
         self._rebuild_idle = 0
+        if self._pending_anim or self._animating:
+            # Defer status/meta/layout rebuilds until the enter animation finishes so sent messages
+            # animate with the exact same uninterrupted smoothness as received messages.
+            return False
         self._rebuild_queued = False
         m = self.msg
         if m is None:
@@ -281,31 +444,101 @@ class MessageRow(Gtk.Box):
         return False
 
     def animate_in(self) -> None:
-        """Slide this message up into its place when it is sent or received."""
+        """Slide this message up into its place once the viewport has settled at the bottom."""
         gtk_settings = Gtk.Settings.get_default()
         enabled = bool(self.view.settings["appearance.message_animations"])
         if gtk_settings is not None and not gtk_settings.get_property("gtk-enable-animations"):
             enabled = False
         if not enabled:
+            self._animating = False
+            self._pending_anim = False
             self.reveal.set_transition_type(Gtk.RevealerTransitionType.NONE)
             self.reveal.set_reveal_child(True)
+            self.row.remove_css_class("animate-pending")
             self.row.remove_css_class("animate-enter")
             return
-        # Keep the row at its full final height so GtkListView scrolls once without snapping,
-        # and play a GPU-only CSS slide-up + fade-in synchronously on Frame 0 (no 1-frame flash).
+        if self._animating or self._pending_anim:
+            return
+        # Start the subtle slide-up immediately on Frame 0 (never hide at opacity: 0 waiting on ticks,
+        # which makes the bottom of the chat look empty for 1-3 frames).
         if self._reveal_idle:
             GLib.source_remove(self._reveal_idle)
             self._reveal_idle = 0
+        if getattr(self, "_tick_id", 0):
+            self.row.remove_tick_callback(self._tick_id)
+            self._tick_id = 0
         self.reveal.set_transition_type(Gtk.RevealerTransitionType.NONE)
         self.reveal.set_reveal_child(True)
+        self.row.remove_css_class("animate-pending")
         self.row.remove_css_class("animate-enter")
         self.row.add_css_class("animate-enter")
-        self._reveal_idle = GLib.timeout_add(420, self._reveal_content)
+        if self.msg is not None and self.msg.outgoing:
+            self.row.remove_css_class("enc-flash")
+            self.row.add_css_class("enc-flash")
+            if getattr(self, "_flash_timer", 0):
+                GLib.source_remove(self._flash_timer)
+            self._flash_timer = GLib.timeout_add(2600, self._clear_enc_flash)
+        self._pending_anim = False
+        self._animating = True
+        self._reveal_idle = GLib.timeout_add(250, self._reveal_content)
+
+    def _clear_enc_flash(self) -> bool:
+        self._flash_timer = 0
+        if hasattr(self, "row"):
+            self.row.remove_css_class("enc-flash")
+        return False
+
+    def _vadj_settled(self) -> bool:
+        vadj = getattr(self.view, "vadj", None)
+        if vadj is None:
+            return True
+        upper = vadj.get_upper()
+        page = vadj.get_page_size()
+        if upper <= page:
+            return True
+        return vadj.get_value() + page >= upper - 1.0
+
+    def _on_anim_tick(self, _widget, _clock) -> bool:
+        if not hasattr(self, "row") or self.msg is None:
+            self._tick_id = 0
+            self._pending_anim = False
+            return GLib.SOURCE_REMOVE
+        self._anim_waits += 1
+        # Wait for at least 1 real GTK layout pass (row allocated & vadj settled at new upper)
+        if self._anim_waits < 2 or (not (self.row.get_height() > 0 and self._vadj_settled()) and self._anim_waits < 5):
+            return GLib.SOURCE_CONTINUE
+        self._tick_id = 0
+        self._start_enter_animation(from_tick=True)
+        return GLib.SOURCE_REMOVE
+
+    def _start_enter_animation(self, from_tick: bool = False) -> bool:
+        self._reveal_idle = 0
+        if not hasattr(self, "row") or self.msg is None:
+            self._pending_anim = False
+            return False
+        if not from_tick and not self._vadj_settled() and self._anim_waits < 4:
+            self._anim_waits += 1
+            self._reveal_idle = GLib.idle_add(self._start_enter_animation, priority=GLib.PRIORITY_HIGH_IDLE + 22)
+            return False
+        self._pending_anim = False
+        self._animating = True
+        self.row.remove_css_class("animate-pending")
+        self.row.add_css_class("animate-enter")
+        self._reveal_idle = GLib.timeout_add(300, self._reveal_content)
+        return False
 
     def _reveal_content(self) -> bool:
         self._reveal_idle = 0
+        self._animating = False
+        self._pending_anim = False
+        self._anim_waits = 0
+        self._tick_id = 0
         if hasattr(self, "row"):
+            self.row.remove_css_class("animate-pending")
             self.row.remove_css_class("animate-enter")
+        if getattr(self, "_rebuild_queued", False) and not getattr(self, "_rebuild_idle", 0) and \
+                getattr(self, "msg", None) is not None:
+            self._rebuild_idle = GLib.idle_add(self._rebuild)
         return False
 
     def _on_revealed(self, *_a) -> None:
@@ -357,6 +590,7 @@ class MessageRow(Gtk.Box):
             self.row.add_css_class("mention")
         if self.view.highlight_id == m.id:
             self.row.add_css_class("highlight")
+        self._apply_enc_css_class(m)
         dark = style.is_dark()
         if layout == "compact":
             self._build_compact(m, dark)
@@ -492,37 +726,22 @@ class MessageRow(Gtk.Box):
 
     def _meta_icons(self, box: Gtk.Box, m: MessageItem) -> None:
         self._showing_edited = bool(m.edited)
-        if m.encryption:
-            icon = Gtk.Image.new_from_icon_name("ward-lock-symbolic")
-            icon.add_css_class("message-meta")
-            trust = {"verified": _("from a verified device"), "trusted": _("from a trusted device"),
-                     "undecided": _("from a device you haven't decided about"),
-                     "distrusted": _("from a distrusted device")}.get(m.trust, "")
-            icon.set_tooltip_text(("%s %s" % (_("Encrypted with %s") % ENC_NAMES.get(m.encryption, m.encryption),
-                                              trust)).strip())
-            if m.trust in ("undecided", "distrusted"):
-                icon.add_css_class("trust-" + m.trust)
-            if m.extra.get("local_only"):
-                icon.set_tooltip_text(_("Kept on this device only: you have no other device that can read it"))
-            box.append(icon)
-        elif m.extra.get("unencrypted"):
-            icon = Gtk.Image(icon_name="ward-lock-open-symbolic", css_classes=["lock-off"])
-            icon.set_tooltip_text(_("Not encrypted"))
+        self._lock_icon = None
+        self._status_icon = None
+        self._lock_kind = self._want_lock_kind(m)
+        if self._lock_kind:
+            icon = Gtk.Image()
+            self._apply_lock_icon(icon, m)
+            self._lock_icon = icon
             box.append(icon)
         if m.edited:
             ed = Gtk.Button(label=_("edited"), css_classes=["flat", "message-meta"], valign=Gtk.Align.CENTER)
             ed.connect("clicked", lambda *_: self.view.show_edit_history(m))
             box.append(ed)
         if m.outgoing and m.status in STATUS_ICON:
-            icon_name, tip = STATUS_ICON[m.status]
-            icon = Gtk.Image.new_from_icon_name(icon_name)
-            icon.add_css_class("message-meta")
-            if m.status == STATUS_READ:
-                icon.add_css_class("trust-trusted")
-            if m.status == STATUS_FAILED:
-                icon.add_css_class("trust-distrusted")
-            icon.set_tooltip_text(_(tip))
-            box.append(icon)
+            stack = self._build_status_stack(m)
+            self._status_icon = stack
+            box.append(stack)
 
     def _reply_preview(self, m: MessageItem) -> Gtk.Widget:
         btn = Gtk.Button(css_classes=["flat", "reply-preview"], halign=Gtk.Align.START)

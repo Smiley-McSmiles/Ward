@@ -82,6 +82,15 @@ SPECS: dict[str, Spec] = {
                           choices=(("system", N_("Follow system")), ("light", N_("Light")), ("dark", N_("Dark")))),
     "appearance.accent": S("choice", "system", N_("Accent colour"), page="appearance", group=N_("Colours"),
                            choices=ACCENTS),
+    "appearance.bubble_color_plain": S("color", "#e01b24", N_("Unencrypted bubble colour"),
+                                       N_("Background tint for unencrypted message bubbles"),
+                                       page="appearance", group=N_("Colours")),
+    "appearance.bubble_color_omemo": S("color", "#3a944a", N_("OMEMO bubble colour"),
+                                       N_("Background tint for OMEMO-encrypted message bubbles"),
+                                       page="appearance", group=N_("Colours")),
+    "appearance.bubble_color_pq": S("color", "#3584e4", N_("PQ bubble colour"),
+                                    N_("Background tint for PQ-encrypted message bubbles"),
+                                    page="appearance", group=N_("Colours")),
     "appearance.nick_colors": S("bool", True, N_("Coloured nicknames"),
                                 N_("The same colour for a person as in Conversations and Dino"),
                                 page="appearance", group=N_("Colours")),
@@ -97,7 +106,7 @@ SPECS: dict[str, Spec] = {
                                           ("relaxed", N_("Relaxed")))),
     "appearance.large_emoji": S("bool", True, N_("Large emoji in emoji-only messages"),
                                 page="appearance", group=N_("Text")),
-    "appearance.layout": S("choice", "cozy", N_("Message layout"), page="appearance", group=N_("Messages"),
+    "appearance.layout": S("choice", "bubbles", N_("Message layout"), page="appearance", group=N_("Messages"),
                            choices=(("bubbles", N_("Bubbles")), ("cozy", N_("Cozy: names and avatars")),
                                     ("compact", N_("Compact: like IRC")))),
     "appearance.chat_animations": S("bool", True, N_("Animate chats"),
@@ -424,6 +433,15 @@ def coerce(spec: Spec, value: Any) -> Any:
         if v and parse_time_range(v) is None:
             raise ValueError("expected HH:MM-HH:MM, got %r" % v)
         return v
+    if t == "color":
+        v = ("" if value is None else str(value)).strip().lower()
+        if len(v) == 7 and v.startswith("#"):
+            try:
+                int(v[1:], 16)
+                return v
+            except ValueError:
+                pass
+        raise ValueError("expected #RRGGBB hex colour, got %r" % (value,))
     if t == "json":
         return value
     return "" if value is None else str(value)

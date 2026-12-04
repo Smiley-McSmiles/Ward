@@ -8,7 +8,7 @@ import os
 import weakref
 from collections import OrderedDict
 
-from gi.repository import Adw, Gio, GLib, GObject, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk
 
 from .. import deps, paths, schema, util
 from ..core.models import AccountItem
@@ -69,6 +69,35 @@ def spec_row(spec: schema.Spec, value, on_change) -> Gtk.Widget | None:
         row.add_suffix(reset)
         if value:
             row.set_subtitle(value)
+        return row
+    if spec.type == "color":
+        cur = str(value or spec.default)
+        row = Adw.ActionRow(title=title, subtitle=cur)
+        btn = Gtk.ColorDialogButton(valign=Gtk.Align.CENTER)
+        btn.set_dialog(Gtk.ColorDialog(with_alpha=False))
+        rgba = Gdk.RGBA()
+        if rgba.parse(cur):
+            btn.set_rgba(rgba)
+        reset = Gtk.Button(icon_name="edit-undo-symbolic", valign=Gtk.Align.CENTER, css_classes=["flat"],
+                           tooltip_text=_("Default"))
+
+        def color_set(b, _p):
+            c = b.get_rgba()
+            hx = "#%02x%02x%02x" % (round(c.red * 255), round(c.green * 255), round(c.blue * 255))
+            row.set_subtitle(hx)
+            on_change(hx)
+
+        def color_reset(*_a):
+            r = Gdk.RGBA()
+            if r.parse(spec.default):
+                btn.set_rgba(r)
+            row.set_subtitle(spec.default)
+            on_change(spec.default)
+
+        btn.connect("notify::rgba", color_set)
+        reset.connect("clicked", color_reset)
+        row.add_suffix(btn)
+        row.add_suffix(reset)
         return row
     if spec.type == "sound":
         return _sound_row(spec, title, value, on_change)
