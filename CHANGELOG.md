@@ -1,8 +1,8 @@
 # Changelog
 
-## v1.2.0 (2026-12-04)
+## v1.1.2 (2026-12-04)
 
-Ward 1.2.0 makes **Bubbles** the default message layout, adds customizable encryption-based bubble colors with a smooth fade-out animation for sent messages, eliminates the 1-frame scroll/snap stutter on encrypted message sends, and preserves kinetic scroll momentum in large chats.
+Ward 1.1.2 makes **Bubbles** the default message layout, adds customizable encryption-based bubble colors (and matching send button colors) with a smooth fade-out animation for sent messages, eliminates the 1-frame scroll/snap stutter on encrypted message sends, and preserves kinetic scroll momentum in large chats.
 
 ### Message Bubble Colors & Default Layout
 
