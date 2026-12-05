@@ -1042,7 +1042,7 @@ class GuiPerfFixesTests(unittest.TestCase):
         self.assertEqual(children[2].get_text(), "After code")
 
     def test_view_window_stays_below_gtk_cache_cliff_and_shifts_cleanly(self):
-        from ward.gui.conversation import PREWARM_RADIUS, VIEW_STEP, VIEW_WINDOW
+        from ward.gui.conversation import PREWARM_RADIUS, VIEW_INIT, VIEW_STEP, VIEW_WINDOW
 
         view = ConversationView(self._make_window_stub())
         self.assertTrue(view.scroller.get_kinetic_scrolling())
@@ -1056,19 +1056,24 @@ class GuiPerfFixesTests(unittest.TestCase):
         view.chat = chat
         view.ml = ml
         view._view_store = Gio.ListStore(item_type=MessageItem)
-        view._reset_view_window(at_end=True)
+        view._reset_view_window(at_end=True, limit=VIEW_INIT)
 
-        # Window stays strictly <= VIEW_WINDOW (180 < 200) and starts at the tail
-        self.assertEqual(view._view_store.get_n_items(), VIEW_WINDOW)
-        self.assertEqual(view._view_offset, 400 - VIEW_WINDOW)
+        # Initial open shows only VIEW_INIT (60) rows at the tail for fast chat switching
+        self.assertEqual(view._view_store.get_n_items(), VIEW_INIT)
+        self.assertEqual(view._view_offset, 400 - VIEW_INIT)
         self.assertTrue(view._at_tail())
-        self.assertEqual(view._view_store.get_item(VIEW_WINDOW - 1).id, 499)
+        self.assertEqual(view._view_store.get_item(VIEW_INIT - 1).id, 499)
 
-        # Shifting up slides the window backward by VIEW_STEP without exceeding VIEW_WINDOW
+        # First wall shift expands the window by VIEW_STEP (100 -> 160 <= VIEW_WINDOW), still at tail
+        self.assertTrue(view._shift_window_up())
+        self.assertEqual(view._view_store.get_n_items(), VIEW_INIT + VIEW_STEP)
+        self.assertEqual(view._view_offset, 400 - VIEW_INIT - VIEW_STEP)
+
+        # Second wall shift caps cleanly at VIEW_WINDOW (180 < 200) and trims from the tail
         self.assertTrue(view._shift_window_up())
         self.assertEqual(view._view_store.get_n_items(), VIEW_WINDOW)
         self.assertFalse(view._at_tail())
-        self.assertEqual(view._view_offset, 400 - VIEW_WINDOW - VIEW_STEP)
+        self.assertEqual(view._view_offset, 400 - VIEW_INIT - VIEW_STEP * 2)
 
         # Prewarm queue covers rows both above and below the active window (up to PREWARM_RADIUS each side)
         self.assertTrue(any(idx < view._view_offset for idx in view._prewarm_indices))
@@ -1087,7 +1092,7 @@ class GuiPerfFixesTests(unittest.TestCase):
         ])
         view._sync_view_window(ml.store, 0, 0, 60)
         self.assertEqual(view._view_store.get_n_items(), VIEW_WINDOW)
-        self.assertEqual(view._view_offset, 400 - VIEW_WINDOW - VIEW_STEP + 60)
+        self.assertEqual(view._view_offset, 400 - VIEW_INIT - VIEW_STEP * 2 + 60)
 
         # Shifting down moves back toward the tail
         self.assertTrue(view._shift_window_down())
@@ -1126,6 +1131,60 @@ class GuiPerfFixesTests(unittest.TestCase):
         self.assertFalse(row._fast_active)
         self.assertIsNot(row._col, col1)
         row.unbind()
+
+    def test_forward_message_sends_attachment_as_file_not_aesgcm_url(self):
+        from ward.core.models import AttachmentItem
+
+        view = ConversationView(self._make_window_stub())
+        src_chat = ChatItem(id=1, account_id=1, jid="src@example.org", name="Src", type="chat")
+        dest_chat = ChatItem(id=2, account_id=1, jid="dst@example.org", name="Dst", type="chat")
+        sent_files = []
+        sent_texts = []
+        downloaded = []
+
+        async def fake_send_file(chat, path, caption=""):
+            sent_files.append((chat, path, caption))
+
+        async def fake_send_text(chat, text):
+            sent_texts.append((chat, text))
+
+        async def fake_download(chat, msg, att):
+            downloaded.append((chat, msg, att))
+            return "/tmp/downloaded.png"
+
+        self.core.files = SimpleNamespace(send_file=fake_send_file, download=fake_download)
+        self.core.messaging = SimpleNamespace(send_text=fake_send_text)
+
+        async def run():
+            with tempfile.NamedTemporaryFile(suffix=".png") as tf:
+                url = "aesgcm://upload.example.org/file/shot.png#deadbeef"
+                att = AttachmentItem(id=10, message_id=1, url=url, name="shot.png",
+                                     mime="image/png", local_path=tf.name)
+                m = MessageItem(id=1, chat_id=1, timestamp=1_700_000_000_000, direction=0,
+                                sender="src@example.org", body=url, attachments=[att])
+                await view._forward_message(src_chat, m, dest_chat)
+                self.assertEqual(sent_files, [(dest_chat, tf.name, "")])
+                self.assertEqual(sent_texts, [])
+
+            # Undownloaded attachment downloads first, then forwards with real caption
+            sent_files.clear()
+            att2 = AttachmentItem(id=11, message_id=2, url="aesgcm://upload.example.org/file/a.png#cafe",
+                                  name="a.png", mime="image/png", local_path="")
+            m2 = MessageItem(id=2, chat_id=1, timestamp=1_700_000_001_000, direction=0,
+                             sender="src@example.org", body="check this out", attachments=[att2])
+            await view._forward_message(src_chat, m2, dest_chat)
+            self.assertEqual(len(downloaded), 1)
+            self.assertEqual(sent_files, [(dest_chat, "/tmp/downloaded.png", "check this out")])
+            self.assertEqual(sent_texts, [])
+
+            # Plain text message forwards via send_text
+            m3 = MessageItem(id=3, chat_id=1, timestamp=1_700_000_002_000, direction=0,
+                             sender="src@example.org", body="hello there")
+            await view._forward_message(src_chat, m3, dest_chat)
+            self.assertEqual(sent_texts, [(dest_chat, "hello there")])
+
+        asyncio.run(run())
+        view.show_chat(None)
 
 
 if __name__ == "__main__":

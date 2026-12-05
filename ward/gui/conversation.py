@@ -52,6 +52,7 @@ def selected_text(widget: Gtk.Widget) -> str:
 
 
 KEEP_MESSAGES = 100     # of a chat no longer shown
+VIEW_INIT = 60          # initial rows shown when opening a chat at the bottom (expands to VIEW_WINDOW on scroll-up)
 VIEW_WINDOW = 180       # keep GtkListView strictly below GTK4's 200-item cache cliff to prevent scroll oscillation
 VIEW_STEP = 100         # rows shifted when hitting the top/bottom wall of the 180-item window
 PREWARM_RADIUS = 200    # messages buffered/prewarmed above and below the active window
@@ -625,7 +626,11 @@ class ConversationView(Gtk.Box):
             # the new id in _animate_ids already
             self._chat_handlers.append((store, store.connect("items-changed", self._on_items_changed)))
             self._view_store = Gio.ListStore(item_type=MessageItem)
-            self._reset_view_window(at_end=(unread_idx < 0), center=unread_idx if unread_idx >= 0 else None)
+            self._reset_view_window(
+                at_end=(unread_idx < 0),
+                center=unread_idx if unread_idx >= 0 else None,
+                limit=VIEW_INIT if unread_idx < 0 else VIEW_WINDOW,
+            )
             model = Gtk.NoSelection.new(self._view_store)
             self._chat_handlers.append((ml, ml.connect("notify::loading", lambda *_: self.loading_spinner.set_visible(
                 ml.loading))))
@@ -793,19 +798,21 @@ class ConversationView(Gtk.Box):
             return True
         return self._view_offset + self._view_store.get_n_items() >= self.ml.store.get_n_items()
 
-    def _reset_view_window(self, *, at_end: bool = False, center: int | None = None) -> None:
+    def _reset_view_window(self, *, at_end: bool = False, center: int | None = None,
+                           limit: int = VIEW_WINDOW) -> None:
         if self.ml is None or self._view_store is None:
             return
         store = self.ml.store
         n = store.get_n_items()
-        if n <= VIEW_WINDOW:
+        cap = min(VIEW_WINDOW, max(1, limit))
+        if n <= cap:
             start, end = 0, n
         elif at_end or center is None:
             end = n
-            start = n - VIEW_WINDOW
+            start = n - cap
         else:
-            start = max(0, min(n - VIEW_WINDOW, center - VIEW_WINDOW // 2))
-            end = start + VIEW_WINDOW
+            start = max(0, min(n - cap, center - cap // 2))
+            end = start + cap
         self._view_offset = start
         items = [store.get_item(i) for i in range(start, end)]
         self._view_store.splice(0, self._view_store.get_n_items(), items)
@@ -1026,7 +1033,7 @@ class ConversationView(Gtk.Box):
                 self.core.set_active_chat(self.chat)
         # Only shift the 180-item window when the user reaches the top/bottom wall so normal
         # scrolling stays uninterrupted with native kinetic momentum.
-        if value <= 2.0 and self.ml is not None:
+        if not self._stick and upper > page_size and value <= 2.0 and self.ml is not None:
             if not self._shift_window_up() and self.ml.has_older and not self._loading_older:
                 self._cancel_kinetic()
                 widgets.run(self, self._load_older())
@@ -1684,14 +1691,31 @@ class ConversationView(Gtk.Box):
         compat.alert(self, _("Remove this message?"), _("It is removed for everyone in the group."),
                      [("cancel", _("Cancel"), ""), ("remove", _("Remove"), "destructive")], go, extra=entry)
 
+    async def _forward_message(self, src_chat: ChatItem | None, m: MessageItem, dest_chat: ChatItem) -> None:
+        if m.attachments:
+            urls = {a.url for a in m.attachments if a.url}
+            caption = "" if (m.body or "").strip() in urls else m.body
+            sent_any = False
+            for i, att in enumerate(m.attachments):
+                path = att.local_path if att.local_path and os.path.exists(att.local_path) else None
+                if path is None and src_chat is not None and att.url:
+                    path = await self.core.files.download(src_chat, m, att)
+                if path:
+                    await self.core.files.send_file(dest_chat, path, caption=caption if i == 0 else "")
+                    sent_any = True
+            if sent_any:
+                return
+        text = m.body or "\n".join(a.url for a in m.attachments if a.url)
+        if text:
+            await self.core.messaging.send_text(dest_chat, text)
+
     def _forward(self, m: MessageItem) -> None:
         from .dialogs import ChatPicker
 
+        src_chat = self.chat
+
         def picked(chat):
-            text = m.body
-            if m.attachments and not text:
-                text = "\n".join(a.url for a in m.attachments if a.url)
-            widgets.run(self, self.core.messaging.send_text(chat, text), error=_("Could not forward"))
+            widgets.run(self, self._forward_message(src_chat, m, chat), error=_("Could not forward"))
             compat.toast(self, _("Forwarded to %s") % (chat.name or chat.jid))
         ChatPicker(self.window, _("Forward to…"), picked).present(self)
 
