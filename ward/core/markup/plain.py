@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import html
 
+from .latex import latex_to_unicode
 from .tree import (
     BOLD,
     CODE,
     ITALIC,
     LINK,
+    MATH,
     SPOILER,
     STRIKE,
     Block,
@@ -18,6 +20,7 @@ from .tree import (
     Heading,
     Inlines,
     ListBlock,
+    MathBlock,
     Paragraph,
     Quote,
     Rule,
@@ -37,7 +40,7 @@ def inlines_text(runs: Inlines, hide_spoilers: bool) -> str:
             last_spoiler = r.spoiler_id
             continue
         last_spoiler = 0
-        out.append(r.text)
+        out.append(latex_to_unicode(r.text) if MATH in r.styles else r.text)
     return "".join(out)
 
 
@@ -52,6 +55,8 @@ def _blocks(blocks: list[Block], hide: bool) -> list[str]:
             lines.extend(inlines_text(b.inlines, hide).split("\n"))
         elif isinstance(b, CodeBlock):
             lines.extend(b.text.split("\n"))
+        elif isinstance(b, MathBlock):
+            lines.extend(latex_to_unicode(b.text).split("\n"))
         elif isinstance(b, Quote):
             lines.extend("> " + x if x else ">" for x in _blocks(b.children, hide))
         elif isinstance(b, ListBlock):

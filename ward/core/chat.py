@@ -78,6 +78,7 @@ class ChatService(GObject.Object):
     __gsignals__ = {
         "received": (GObject.SignalFlags.RUN_LAST, None, (object, object, str)),   # chat, message, mode
         "send-failed": (GObject.SignalFlags.RUN_LAST, None, (object, object, str)),
+        "scheduled-changed": (GObject.SignalFlags.RUN_LAST, None, ()),
     }
 
     def __init__(self, core):
@@ -89,7 +90,126 @@ class ChatService(GObject.Object):
         self._sent_state: dict[int, str] = {}      # chat id -> last chat state we sent
         self._marking_read: set[int] = set()
         self._outbox_locks: dict[int, asyncio.Lock] = {}
+        self._scheduled: list[dict] = self._load_scheduled()
+        self._sched_sending: set[str] = set()
+        self._sched_timer: int = 0
+        self._ensure_sched_timer()
         core.pep.register(NS_MDS, self._on_mds)
+
+    # ================================================================== scheduled messages
+    def _scheduled_path(self):
+        from pathlib import Path
+        from .. import paths
+        return Path(paths.data_dir()) / "scheduled.json"
+
+    def _load_scheduled(self) -> list[dict]:
+        import json
+        p = self._scheduled_path()
+        try:
+            if p.is_file():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return [d for d in data if isinstance(d, dict) and d.get("id") and d.get("text")]
+        except Exception:
+            pass
+        return []
+
+    def _save_scheduled(self) -> None:
+        import json
+        p = self._scheduled_path()
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(self._scheduled, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            log.debug("could not save scheduled messages", exc_info=True)
+
+    def _ensure_sched_timer(self) -> None:
+        if self._scheduled and not self._sched_timer:
+            from gi.repository import GLib
+            self._sched_timer = GLib.timeout_add_seconds(5, self._tick_scheduled)
+        elif not self._scheduled and self._sched_timer:
+            from gi.repository import GLib
+            GLib.source_remove(self._sched_timer)
+            self._sched_timer = 0
+
+    def scheduled_for(self, chat_id: int) -> list[dict]:
+        return sorted(
+            [dict(x) for x in self._scheduled if x.get("chat_id") == chat_id],
+            key=lambda x: x.get("send_at", 0),
+        )
+
+    def schedule_message(self, chat: ChatItem, text: str, send_at_ms: int,
+                         reply_to: MessageItem | None = None, silent: bool = False) -> dict:
+        item = {
+            "id": util.random_id(12),
+            "account_id": chat.account_id,
+            "chat_id": chat.id,
+            "jid": chat.jid,
+            "text": text.rstrip(),
+            "reply_to_id": reply_to.id if reply_to is not None else 0,
+            "silent": bool(silent),
+            "send_at": int(send_at_ms),
+        }
+        self._scheduled.append(item)
+        self._save_scheduled()
+        self._ensure_sched_timer()
+        self.emit("scheduled-changed")
+        return item
+
+    def cancel_scheduled(self, item_id: str) -> None:
+        before = len(self._scheduled)
+        self._scheduled = [x for x in self._scheduled if x.get("id") != item_id]
+        if len(self._scheduled) != before:
+            self._save_scheduled()
+            self._ensure_sched_timer()
+            self.emit("scheduled-changed")
+
+    def update_scheduled(self, item_id: str, text: str | None = None,
+                         send_at_ms: int | None = None, silent: bool | None = None) -> dict | None:
+        for item in self._scheduled:
+            if item.get("id") == item_id:
+                if text is not None and text.strip():
+                    item["text"] = text.rstrip()
+                if send_at_ms is not None:
+                    item["send_at"] = int(send_at_ms)
+                if silent is not None:
+                    item["silent"] = bool(silent)
+                self._save_scheduled()
+                self._ensure_sched_timer()
+                self.emit("scheduled-changed")
+                return dict(item)
+        return None
+
+    async def send_scheduled_now(self, item_id: str) -> None:
+        item = next((x for x in self._scheduled if x.get("id") == item_id), None)
+        if item is None or item_id in self._sched_sending:
+            return
+        self._sched_sending.add(item_id)
+        try:
+            chat = self.core.chats.by_id(item["chat_id"])
+            if chat is None:
+                self.cancel_scheduled(item_id)
+                return
+            session = self.core.session(chat.account_id)
+            if session is None or not session.online:
+                return
+            self._scheduled = [x for x in self._scheduled if x.get("id") != item_id]
+            self._save_scheduled()
+            self._ensure_sched_timer()
+            self.emit("scheduled-changed")
+            await self.send_text(chat, item["text"], silent=bool(item.get("silent")))
+        finally:
+            self._sched_sending.discard(item_id)
+
+    def _tick_scheduled(self) -> bool:
+        if not self._scheduled:
+            self._sched_timer = 0
+            return False
+        now = now_ms()
+        due = [x["id"] for x in self._scheduled if x.get("send_at", 0) <= now and x["id"] not in self._sched_sending]
+        for item_id in due:
+            aio.spawn(self.send_scheduled_now(item_id))
+        return True
 
     # ================================================================== plumbing
     def attach(self, session) -> None:
@@ -393,6 +513,8 @@ class ChatService(GObject.Object):
         eo = emoji_only(body)
         if eo:
             extra["emoji_only"] = eo
+        if pm.silent:
+            extra["silent"] = True
         values = {"chat_id": chat.id, "stanza_id": inc.archive_id or None, "origin_id": pm.origin_id or None,
                   "msg_id": pm.id or None, "sender": sender, "sender_jid": sender_jid, "occupant_id": occupant_id,
                   "direction": direction, "timestamp": inc.when, "body": body, "is_markdown": int(pm.markdown),
@@ -735,7 +857,8 @@ class ChatService(GObject.Object):
             raise NotConnected(str(chat.account_id))
         return s
 
-    async def send_text(self, chat: ChatItem, text: str, reply_to: MessageItem | None = None) -> MessageItem | None:
+    async def send_text(self, chat: ChatItem, text: str, reply_to: MessageItem | None = None,
+                        silent: bool = False) -> MessageItem | None:
         text = text.rstrip()
         if not text.strip():
             return None
@@ -745,6 +868,8 @@ class ChatService(GObject.Object):
         msg_id = util.random_id(18)
         body = text
         extra: dict = {}
+        if silent:
+            extra["silent"] = True
         if emoji_only(text):
             extra["emoji_only"] = emoji_only(text)
         if reply_to is not None:
@@ -784,6 +909,8 @@ class ChatService(GObject.Object):
         stanzas.set_body(el, wire)
         stanzas.add_origin_id(el, msg.origin_id or msg.msg_id)
         stanzas.add_markdown_flag(el)
+        if msg.extra.get("silent"):
+            stanzas.add_silent(el)
         if not group and chat.jid != session.jid:
             stanzas.add_receipt_request(el)
         stanzas.add_markable(el)

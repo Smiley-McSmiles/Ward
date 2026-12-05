@@ -165,8 +165,13 @@ class Composer(Gtk.Box):
         widgets.emoji_button(self.emoji_button, self.settings, self._insert)
         box.append(self.emoji_button)
         self.send_button = Gtk.Button(icon_name="ward-send-symbolic", css_classes=["suggested-action", "circular", "send-button"],
-                                      valign=Gtk.Align.CENTER, sensitive=False, tooltip_text=_("Send"))
+                                      valign=Gtk.Align.CENTER, sensitive=False,
+                                      tooltip_text=_("Send (right-click or Ctrl+Shift+Enter for options)"))
         self.send_button.connect("clicked", lambda *_: self.send())
+        send_rc = Gtk.GestureClick(button=3)
+        send_rc.connect("pressed", lambda *_: self._show_send_menu())
+        self.send_button.add_controller(send_rc)
+        self._send_menu_popover: Gtk.Popover | None = None
         row.append(self.send_button)
 
         self.buffer.connect("changed", self._on_changed)
@@ -397,6 +402,9 @@ class Composer(Gtk.Box):
                 self.popover.popdown()
                 return True
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            if ctrl and shift:
+                self._show_send_menu()
+                return True
             send_with_ctrl = self.settings["chats.send_with"] == "ctrl_enter"
             if shift or (ctrl != send_with_ctrl):
                 if send_with_ctrl and not ctrl:
@@ -618,7 +626,7 @@ class Composer(Gtk.Box):
         self._update_placeholder(force=True)
 
     # ================================================================== sending
-    def send(self) -> None:
+    def send(self, silent: bool = False) -> None:
         chat = self.chat
         text = self._text()
         if chat is None or not text.strip():
@@ -641,8 +649,212 @@ class Composer(Gtk.Box):
         reply = self.reply_to
         self.cancel(clear=False)
         self._clear()
-        widgets.run(self, self.core.messaging.send_text(chat, text, reply), error=_("Could not send"))
+        widgets.run(self, self.core.messaging.send_text(chat, text, reply, silent=silent), error=_("Could not send"))
         self.view.scroll_to_bottom()
+
+    def _show_send_menu(self) -> None:
+        chat = self.chat
+        if chat is None or not self._text().strip():
+            return
+        if self._send_menu_popover is not None:
+            self._send_menu_popover.unparent()
+        pop = Gtk.Popover()
+        pop.set_parent(self.send_button)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2,
+                      margin_top=4, margin_bottom=4, margin_start=4, margin_end=4)
+
+        def add_item(icon: str, label: str, cb) -> None:
+            b = Gtk.Button(css_classes=["flat"])
+            row = Gtk.Box(spacing=8)
+            row.append(Gtk.Image.new_from_icon_name(icon))
+            row.append(Gtk.Label(label=label, xalign=0))
+            b.set_child(row)
+            b.connect("clicked", lambda *_: (pop.popdown(), cb()))
+            box.append(b)
+
+        add_item("notifications-disabled-symbolic", _("Send silently"), lambda: self.send(silent=True))
+        add_item("alarm-symbolic", _("Schedule send…"), self._show_schedule_dialog)
+        pop.set_child(box)
+        self._send_menu_popover = pop
+        pop.popup()
+
+    def _show_schedule_dialog(self) -> None:
+        import datetime as _dt
+        import time as _time
+
+        chat = self.chat
+        text = self._text()
+        if chat is None or not text.strip():
+            return
+        if self.settings["chats.shortcodes"]:
+            text = emoji.replace_shortcodes(text)
+        if self.settings["chats.ascii_smileys"]:
+            text = emoji.replace_smileys(text)
+        reply = self.reply_to
+
+        dlg = compat.Dialog(_("Schedule message"), 360, 320)
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                       margin_top=12, margin_bottom=16, margin_start=16, margin_end=16)
+
+        silent_row = Adw.SwitchRow(title=_("Send silently"), subtitle=_("Deliver without notification sound"))
+        opts_group = Adw.PreferencesGroup()
+        opts_group.add(silent_row)
+        body.append(opts_group)
+
+        def commit(send_at_ms: int, label: str) -> None:
+            self.core.messaging.schedule_message(chat, text, send_at_ms, reply_to=reply,
+                                                 silent=silent_row.get_active())
+            self.cancel(clear=False)
+            self._clear()
+            dlg.close()
+            compat.toast(self, _("Scheduled: %s") % label)
+
+        now_s = _time.time()
+        tomorrow_9 = _dt.datetime.now().replace(hour=9, minute=0, second=0, microsecond=0) + _dt.timedelta(days=1)
+        presets = [
+            (_("In 15 minutes"), int((now_s + 15 * 60) * 1000)),
+            (_("In 1 hour"), int((now_s + 60 * 60) * 1000)),
+            (_("In 3 hours"), int((now_s + 3 * 60 * 60) * 1000)),
+            (_("Tomorrow at 9:00 AM"), int(tomorrow_9.timestamp() * 1000)),
+        ]
+        pbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        for label, ts in presets:
+            btn = Gtk.Button(label=label, css_classes=["pill"])
+            btn.connect("clicked", lambda _b, t=ts, lb=label: commit(t, lb))
+            pbox.append(btn)
+        body.append(pbox)
+
+        custom_row = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER, margin_top=4)
+        hrs = Gtk.SpinButton.new_with_range(0, 168, 1)
+        hrs.set_value(0)
+        mins = Gtk.SpinButton.new_with_range(1, 59, 5)
+        mins.set_value(30)
+        custom_row.append(Gtk.Label(label=_("In")))
+        custom_row.append(hrs)
+        custom_row.append(Gtk.Label(label=_("h")))
+        custom_row.append(mins)
+        custom_row.append(Gtk.Label(label=_("m")))
+        custom_btn = Gtk.Button(label=_("Schedule"), css_classes=["suggested-action"])
+
+        def do_custom(*_a) -> None:
+            delta_s = int(hrs.get_value()) * 3600 + int(mins.get_value()) * 60
+            if delta_s <= 0:
+                return
+            ts = int((_time.time() + delta_s) * 1000)
+            commit(ts, _dt.datetime.fromtimestamp(ts / 1000).strftime("%b %d, %H:%M"))
+
+        custom_btn.connect("clicked", do_custom)
+        custom_row.append(custom_btn)
+        body.append(custom_row)
+
+        tv.set_content(body)
+        dlg.set_child(tv)
+        dlg.present(self.get_root())
+
+    def edit_scheduled_dialog(self, item: dict) -> None:
+        import datetime as _dt
+        import time as _time
+
+        item_id = item["id"]
+        selected_ts = [int(item.get("send_at", 0))]
+
+        dlg = compat.Dialog(_("Edit scheduled message"), 400, 420)
+        tv = Adw.ToolbarView()
+        hb = Adw.HeaderBar()
+        tv.add_top_bar(hb)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                       margin_top=12, margin_bottom=16, margin_start=16, margin_end=16)
+
+        # Editable message text
+        sc = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, min_content_height=80, max_content_height=140)
+        tv_edit = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=8, bottom_margin=8,
+                               left_margin=8, right_margin=8, css_classes=["card"])
+        tv_edit.get_buffer().set_text(item.get("text", ""))
+        sc.set_child(tv_edit)
+        body.append(sc)
+
+        when_lbl = Gtk.Label(
+            label=_("Scheduled for %s") % _dt.datetime.fromtimestamp(selected_ts[0] / 1000).strftime("%b %d, %H:%M"),
+            xalign=0, css_classes=["caption", "dim-label"],
+        )
+        body.append(when_lbl)
+
+        def set_when(ts_ms: int) -> None:
+            selected_ts[0] = ts_ms
+            when_lbl.set_text(_("Scheduled for %s") % _dt.datetime.fromtimestamp(ts_ms / 1000).strftime("%b %d, %H:%M"))
+
+        now_s = _time.time()
+        tomorrow_9 = _dt.datetime.now().replace(hour=9, minute=0, second=0, microsecond=0) + _dt.timedelta(days=1)
+        presets = [
+            (_("+15m"), int((now_s + 15 * 60) * 1000)),
+            (_("+1h"), int((now_s + 60 * 60) * 1000)),
+            (_("+3h"), int((now_s + 3 * 60 * 60) * 1000)),
+            (_("Tomorrow 9:00"), int(tomorrow_9.timestamp() * 1000)),
+        ]
+        prow = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+        for label, ts in presets:
+            b = Gtk.Button(label=label, css_classes=["pill"])
+            b.connect("clicked", lambda _b, t=ts: set_when(t))
+            prow.append(b)
+        body.append(prow)
+
+        custom_row = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+        hrs = Gtk.SpinButton.new_with_range(0, 168, 1)
+        hrs.set_value(0)
+        mins = Gtk.SpinButton.new_with_range(1, 59, 5)
+        mins.set_value(30)
+        custom_row.append(Gtk.Label(label=_("In")))
+        custom_row.append(hrs)
+        custom_row.append(Gtk.Label(label=_("h")))
+        custom_row.append(mins)
+        custom_row.append(Gtk.Label(label=_("m")))
+        apply_t = Gtk.Button(label=_("Set time"))
+        apply_t.connect("clicked", lambda *_: set_when(
+            int((_time.time() + int(hrs.get_value()) * 3600 + int(mins.get_value()) * 60) * 1000)
+        ))
+        custom_row.append(apply_t)
+        body.append(custom_row)
+
+        silent_row = Adw.SwitchRow(title=_("Send silently"), active=bool(item.get("silent")))
+        grp = Adw.PreferencesGroup()
+        grp.add(silent_row)
+        body.append(grp)
+
+        actions = Gtk.Box(spacing=8, halign=Gtk.Align.END, margin_top=4)
+        del_btn = Gtk.Button(label=_("Delete"), css_classes=["destructive-action"])
+        del_btn.connect("clicked", lambda *_: (self.core.messaging.cancel_scheduled(item_id), dlg.close()))
+        now_btn = Gtk.Button(label=_("Send now"))
+
+        def do_send_now(*_a) -> None:
+            buf = tv_edit.get_buffer()
+            txt = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+            if txt.strip():
+                self.core.messaging.update_scheduled(item_id, text=txt, silent=silent_row.get_active())
+            dlg.close()
+            widgets.run(self, self.core.messaging.send_scheduled_now(item_id))
+
+        now_btn.connect("clicked", do_send_now)
+        save_btn = Gtk.Button(label=_("Save"), css_classes=["suggested-action"])
+
+        def do_save(*_a) -> None:
+            buf = tv_edit.get_buffer()
+            txt = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+            if txt.strip():
+                self.core.messaging.update_scheduled(item_id, text=txt, send_at_ms=selected_ts[0],
+                                                     silent=silent_row.get_active())
+            dlg.close()
+
+        save_btn.connect("clicked", do_save)
+        actions.append(del_btn)
+        actions.append(now_btn)
+        actions.append(save_btn)
+        body.append(actions)
+
+        tv.set_content(body)
+        dlg.set_child(tv)
+        dlg.present(self.get_root())
 
     def _clear(self) -> None:
         self._loading = True

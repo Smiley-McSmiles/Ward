@@ -77,12 +77,16 @@
     <keyword>Messenger</keyword>
   </keywords>
   <releases>
-    <release version="1.1.3" date="2026-12-04">
+    <release version="1.1.3" date="2026-12-05">
       <description>
         <ul>
-          <li>Eliminate GTK 4 scroll oscillation in long chats with a 180-item sliding window, wall momentum cancellation, ±200 background prewarming, and in-place MessageRow widget recycling</li>
-          <li>Unify the message right-click menu across all text/code areas, add "Copy message" below "Copy selection", and merge non-code Markdown blocks for continuous text selection</li>
-          <li>Lock the quick reaction bar to its message while the emoji picker popover is open</li>
+          <li>Add native LaTeX math rendering for inline ($...$, \(...\)) and display ($$...$$, \[...\]) formulas with stacked fractions, integrals/summations, matrices, zoom support, and Save/Copy buttons</li>
+          <li>Make Markdown task list checkboxes clickable directly in messages (syncing outgoing messages via XEP-0308 and saving received toggles locally)</li>
+          <li>Add zebra-striped Markdown tables with Save as CSV and Copy as CSV buttons, inline code click-to-copy in table cells, and code block line numbers with word-wrap toggle and language-aware Save buttons</li>
+          <li>Add a Saved Messages shortcut (+ menu / Ctrl+Shift+S) for encrypted cross-device notes to self</li>
+          <li>Add Silent Send and Scheduled Send via right-click on the Send button or Ctrl+Shift+Enter, with clickable in-chat scheduled bubbles to edit, reschedule, send now, or delete</li>
+          <li>Eliminate GTK 4 scroll oscillation in long chats with a layout-aware sliding window, wall momentum cancellation, ±200 background prewarming, and in-place MessageRow recycling</li>
+          <li>Fix right-click menus on tall/expandable messages, unify Copy selection / Copy message, add encryption fade animations in Cozy and Compact modes, lock the quick reaction bar while the emoji picker is open, and forward attachments as real files</li>
         </ul>
       </description>
     </release>

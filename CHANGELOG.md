@@ -1,10 +1,15 @@
 # Changelog
 
-## v1.1.3 (2026-12-04)
+## v1.1.3 (2026-12-05)
 
-- **Long-chat scroll stability & recycling**: Add a 180-item sliding window (`VIEW_WINDOW = 180`, `VIEW_STEP = 100`) to keep `Gtk.ListView` below GTK 4's 200-item estimation oscillation threshold, cancel kinetic momentum cleanly at window walls, prewarm ±200 adjacent messages (Markdown & image/video thumbnails) in the background, and recycle plain-text `MessageRow` bubble widgets in place.
-- **Unified message context menu & selection**: Claim right-clicks on `MessageRow` in `CAPTURE` phase so child labels/code views never pop up GTK's generic menu, add **Copy message** right below **Copy selection** when text is selected (including in code blocks), and merge consecutive non-code Markdown blocks (headings, paragraphs, lists) into a single selectable label.
-- **Quick reaction bar lock**: Lock the floating quick reaction bar to its active message while the emoji picker popover is open so moving the pointer across the gap cannot jump it to another message.
+- **Native LaTeX math rendering**: Support inline (`$...$`, `\(...\)`) and display (`$$...$$`, `\[...\]`) LaTeX formulas natively without a WebView—including stacked fractions, big operators with limits (`\sum`, `\prod`, `\int`, `\lim`), square roots with overbars, matrices/cases, currency-safe parsing, `Ctrl`+`+`/`-` zoom scaling, and **Save as `.tex`** / **Copy LaTeX** buttons.
+- **Interactive Markdown task lists**: Click `- [ ]` / `- [x]` checkboxes directly in messages—outgoing messages sync via XEP-0308 message correction, while received messages persist locally in SQLite.
+- **Markdown tables & code block actions**: Zebra-striped tables with **Save as CSV…** and **Copy as CSV** buttons, click-to-copy inline code inside table cells, and code block line numbers with a **Toggle word wrap** button and language-aware **Save as…** button (`.py`, `.sh`, `.kt`, `.rs`, etc.).
+- **Saved Messages**: Add a **Saved Messages** shortcut (`+` menu and `Ctrl`+`Shift`+`S`) that opens and pins an encrypted self-chat synced across your devices.
+- **Silent & Scheduled Send**: Right-click the Send button or press `Ctrl`+`Shift`+`Enter` for **Send silently** (`<silent xmlns='urn:ward:silent:0'/>`, suppressing recipient notifications) or **Schedule send…**. Scheduled messages appear directly in the chat as clickable bubbles where you can edit text/time, toggle silent delivery, send immediately, or delete.
+- **Long-chat scroll stability & recycling**: Add a layout-aware sliding window (`60` items in Bubbles/Cozy, `160` in Compact) to eliminate GTK 4 scroll oscillation, cancel kinetic momentum cleanly at window walls, prewarm ±200 adjacent messages in the background, and recycle plain-text `MessageRow` widgets in place.
+- **Unified message context menu & selection**: Claim right-clicks on `MessageRow` in `CAPTURE` phase, parent popovers to `list_overlay` so tall/expandable (>25 line) messages never clip the menu, add **Copy message** below **Copy selection**, and merge consecutive non-code Markdown blocks for continuous drag-selection.
+- **Encryption fades & attachment forwarding**: Add smooth 2.5s encryption tint fade-out in Cozy and Compact (IRC) modes for both sent and received messages, lock the quick reaction bar while the emoji picker is open, and forward file attachments as real encrypted uploads instead of raw `aesgcm://` links.
 
 ## v1.1.2 (2026-12-04)
 

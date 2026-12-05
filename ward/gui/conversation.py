@@ -38,9 +38,10 @@ def selected_text(widget: Gtk.Widget) -> str:
             return widget.get_text()[start:end]
     if isinstance(widget, Gtk.TextView):
         buf = widget.get_buffer()
-        ok, start, end = buf.get_selection_bounds()
-        if ok:
-            return buf.get_text(start, end, False)
+        bounds = buf.get_selection_bounds()
+        if len(bounds) == 2:
+            return buf.get_text(bounds[0], bounds[1], False)
+        return ""
     child = widget.get_first_child()
     parts = []
     while child is not None:
@@ -52,10 +53,9 @@ def selected_text(widget: Gtk.Widget) -> str:
 
 
 KEEP_MESSAGES = 100     # of a chat no longer shown
-VIEW_INIT = 60          # initial rows shown when opening a chat at the bottom (expands to VIEW_WINDOW on scroll-up)
-VIEW_WINDOW = 180       # keep GtkListView strictly below GTK4's 200-item cache cliff to prevent scroll oscillation
-VIEW_STEP = 100         # rows shifted when hitting the top/bottom wall of the 180-item window
-PREWARM_RADIUS = 200    # messages buffered/prewarmed above and below the active window
+VIEW_WINDOW = 60        # sliding window size for bubbles/cozy (strictly below GTK4's 200-item cache cliff)
+VIEW_WINDOW_COMPACT = 160  # larger sliding window for compact (IRC) mode
+PREWARM_RADIUS = 200    # messages prewarmed above and below the active window
 PREWARM_BATCH = 16      # messages prewarmed per low-priority idle slice
 PREWARM_MAX_IMAGES = 24 # max image/video thumbnails decoded per prewarm pass (protects visible LRU)
 
@@ -117,6 +117,9 @@ class ConversationView(Gtk.Box):
         self._build_banner()
         self._build_search()
         self._build_list()
+        self.scheduled_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, visible=False,
+                                     margin_start=12, margin_end=12, margin_top=4, margin_bottom=6)
+        self.append(self.scheduled_box)
         # not Adw.ToolbarView.add_bottom_bar(): it wraps the bar in a Gtk.WindowHandle, and dragging in the
         # composer then moved the window instead of selecting text
         self.composer = Composer(self)
@@ -127,6 +130,8 @@ class ConversationView(Gtk.Box):
         drop.connect("drop", self._on_drop)
         self.add_controller(drop)
         lifetime.watch(self.settings, "changed", self._on_setting)
+        if hasattr(self.core, "messaging") and hasattr(self.core.messaging, "connect"):
+            lifetime.watch(self.core.messaging, "scheduled-changed", lambda *_: self._refresh_scheduled())
         self._apply_layout()
 
     # ================================================================== building
@@ -550,6 +555,7 @@ class ConversationView(Gtk.Box):
         self._last_result_keys = None
         if chat is None:
             self.composer.set_chat(None)
+            self._refresh_scheduled()
             self.reveal.set_transition_type(Gtk.RevealerTransitionType.NONE)
             self.reveal.set_reveal_child(True)
             return
@@ -570,10 +576,44 @@ class ConversationView(Gtk.Box):
         self.split.set_show_sidebar(is_group and self.settings["ui.members_panel"] and not self.window.narrow)
         self.members.set_chat(chat if is_group else None)
         self.composer.set_chat(chat)
+        self._refresh_scheduled()
         self.search_button.set_active(False)
         self._set_stack_immediate("messages")
         self._prepare_animate_in()
         widgets.run(self, self._open(chat, seq), error=_("Could not load messages"))
+
+    def _refresh_scheduled(self) -> None:
+        import datetime as _dt
+
+        while (ch := self.scheduled_box.get_first_child()) is not None:
+            self.scheduled_box.remove(ch)
+        if self.chat is None or not hasattr(self.core, "messaging") or not hasattr(self.core.messaging, "scheduled_for"):
+            self.scheduled_box.set_visible(False)
+            return
+        items = self.core.messaging.scheduled_for(self.chat.id)
+        if not items:
+            self.scheduled_box.set_visible(False)
+            return
+        for item in items:
+            btn = Gtk.Button(css_classes=["flat", "scheduled-bubble"], halign=Gtk.Align.END,
+                             tooltip_text=_("Click to edit, send now, or delete"))
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            hdr = Gtk.Box(spacing=5)
+            hdr.append(Gtk.Image(icon_name="alarm-symbolic", pixel_size=12))
+            when = _dt.datetime.fromtimestamp(item["send_at"] / 1000).strftime("%b %d, %H:%M")
+            hdr.append(Gtk.Label(label=_("Scheduled · %s") % when, xalign=0, css_classes=["caption", "dim-label"]))
+            if item.get("silent"):
+                hdr.append(Gtk.Image(icon_name="notifications-disabled-symbolic", pixel_size=12,
+                                     tooltip_text=_("Sent silently")))
+            col.append(hdr)
+            txt = Gtk.Label(label=item.get("text", ""), xalign=0, wrap=True, max_width_chars=60,
+                            css_classes=["message-text"])
+            txt.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            col.append(txt)
+            btn.set_child(col)
+            btn.connect("clicked", lambda _b, it=item: self.composer.edit_scheduled_dialog(it))
+            self.scheduled_box.append(btn)
+        self.scheduled_box.set_visible(True)
 
     def _trim_old_ml(self, ml) -> bool:
         if hasattr(self, "ml") and ml is not self.ml:
@@ -629,7 +669,6 @@ class ConversationView(Gtk.Box):
             self._reset_view_window(
                 at_end=(unread_idx < 0),
                 center=unread_idx if unread_idx >= 0 else None,
-                limit=VIEW_INIT if unread_idx < 0 else VIEW_WINDOW,
             )
             model = Gtk.NoSelection.new(self._view_store)
             self._chat_handlers.append((ml, ml.connect("notify::loading", lambda *_: self.loading_spinner.set_visible(
@@ -722,6 +761,14 @@ class ConversationView(Gtk.Box):
         row.unbind()
 
     # ------------------------------------------------------------------ view window & prewarm
+    def _window_size(self) -> int:
+        if self.settings["appearance.layout"] == "compact":
+            return VIEW_WINDOW_COMPACT
+        return VIEW_WINDOW
+
+    def _window_step(self) -> int:
+        return self._window_size() // 2
+
     def _cancel_prewarm(self) -> None:
         if getattr(self, "_prewarm_idle", 0):
             GLib.source_remove(self._prewarm_idle)
@@ -729,7 +776,7 @@ class ConversationView(Gtk.Box):
         self._prewarm_indices = []
         self._prewarm_images = 0
 
-    def _schedule_prewarm(self, *, prefetch: bool = True) -> None:
+    def _schedule_prewarm(self, *, prefetch: bool = False) -> None:
         self._cancel_prewarm()
         if self.ml is None or self._view_store is None or self.chat is None:
             return
@@ -747,8 +794,8 @@ class ConversationView(Gtk.Box):
             self._prewarm_indices = indices
             self._prewarm_images = 0
             self._prewarm_idle = GLib.idle_add(self._run_prewarm_batch, priority=GLib.PRIORITY_LOW)
-        if prefetch and not self._stick and start < PREWARM_RADIUS and self.ml.has_older and not self._loading_older:
-            widgets.run(self, self._load_older())
+        if prefetch and not self._stick and start < self._window_step() and self.ml.has_older and not self._loading_older:
+            widgets.run(self, self._load_older(shift_up=False))
 
     def _run_prewarm_batch(self) -> bool:
         if self.ml is None or self.chat is None or not self._prewarm_indices:
@@ -799,12 +846,13 @@ class ConversationView(Gtk.Box):
         return self._view_offset + self._view_store.get_n_items() >= self.ml.store.get_n_items()
 
     def _reset_view_window(self, *, at_end: bool = False, center: int | None = None,
-                           limit: int = VIEW_WINDOW) -> None:
+                           limit: int | None = None) -> None:
         if self.ml is None or self._view_store is None:
             return
         store = self.ml.store
         n = store.get_n_items()
-        cap = min(VIEW_WINDOW, max(1, limit))
+        win_size = self._window_size()
+        cap = min(win_size, max(1, limit if limit is not None else win_size))
         if n <= cap:
             start, end = 0, n
         elif at_end or center is None:
@@ -828,16 +876,17 @@ class ConversationView(Gtk.Box):
             return False
         self._cancel_kinetic()
         store = self.ml.store
-        take = min(VIEW_STEP, self._view_offset)
+        win_size = self._window_size()
+        take = min(self._window_step(), self._view_offset)
         new_offset = self._view_offset - take
         cur_len = self._view_store.get_n_items()
-        drop = max(0, cur_len + take - VIEW_WINDOW)
+        drop = max(0, cur_len + take - win_size)
         if drop:
             self._view_store.splice(cur_len - drop, drop, [])
         self._view_offset = new_offset
         items = [store.get_item(i) for i in range(new_offset, new_offset + take)]
         self._view_store.splice(0, 0, items)
-        self._schedule_prewarm()
+        self._schedule_prewarm(prefetch=True)
         return True
 
     def _shift_window_down(self) -> bool:
@@ -847,11 +896,12 @@ class ConversationView(Gtk.Box):
         n = store.get_n_items()
         cur_len = self._view_store.get_n_items()
         cur_end = self._view_offset + cur_len
-        take = min(VIEW_STEP, n - cur_end)
+        win_size = self._window_size()
+        take = min(self._window_step(), n - cur_end)
         if take <= 0:
             return False
         self._cancel_kinetic()
-        drop = max(0, cur_len + take - VIEW_WINDOW)
+        drop = max(0, cur_len + take - win_size)
         if drop:
             self._view_offset += drop
             self._view_store.splice(0, drop, [])
@@ -866,24 +916,17 @@ class ConversationView(Gtk.Box):
             return
         old_len = vs.get_n_items()
         n = store.get_n_items()
-        # Case 1: older history prepended at index 0
+        win_size = self._window_size()
+        # Case 1: older history prepended at index 0. Keep the current viewport stable by shifting
+        # _view_offset; _shift_window_up() pulls those rows in only when the user hits the top wall.
         if removed == 0 and added > 0 and pos == 0 and pos + added < n:
-            if self._view_offset == 0:
-                take = min(added, VIEW_WINDOW)
-                new_offset = added - take
-                drop = max(0, old_len + take - VIEW_WINDOW)
-                if drop:
-                    vs.splice(old_len - drop, drop, [])
-                self._view_offset = new_offset
-                vs.splice(0, 0, [store.get_item(i) for i in range(new_offset, new_offset + take)])
-            else:
-                self._view_offset += added
+            self._view_offset += added
             return
         # Case 2: new message(s) appended at the end
         if removed == 0 and added > 0 and pos + added == n:
             if self._view_offset + old_len == pos:
                 vs.splice(old_len, 0, [store.get_item(i) for i in range(pos, pos + added)])
-                extra = vs.get_n_items() - VIEW_WINDOW
+                extra = vs.get_n_items() - win_size
                 if extra > 0:
                     self._view_offset += extra
                     vs.splice(0, extra, [])
@@ -899,8 +942,8 @@ class ConversationView(Gtk.Box):
             vs.remove(pos - self._view_offset)
             return
         # Fallback: resync window around current offset
-        start = max(0, min(self._view_offset, max(0, n - VIEW_WINDOW)))
-        end = min(n, start + VIEW_WINDOW)
+        start = max(0, min(self._view_offset, max(0, n - win_size)))
+        end = min(n, start + win_size)
         self._view_offset = start
         vs.splice(0, vs.get_n_items(), [store.get_item(i) for i in range(start, end)])
 
@@ -1014,7 +1057,7 @@ class ConversationView(Gtk.Box):
                 GLib.source_remove(self._unstick_source)
                 self._unstick_source = 0
             if was_stuck:
-                self._schedule_prewarm()
+                self._schedule_prewarm(prefetch=False)
         elif self._stick and (now <= self._layout_until or now <= self._auto_until or upper_changed):
             if self._unstick_source:
                 GLib.source_remove(self._unstick_source)
@@ -1031,12 +1074,13 @@ class ConversationView(Gtk.Box):
             if self._mark_read_key != key:
                 self._mark_read_key = key
                 self.core.set_active_chat(self.chat)
-        # Only shift the 180-item window when the user reaches the top/bottom wall so normal
-        # scrolling stays uninterrupted with native kinetic momentum.
-        if not self._stick and upper > page_size and value <= 2.0 and self.ml is not None:
+        # Only shift the sliding window when the user actually scrolls up into the top wall
+        # (never during initial chat-open settle) or reaches the bottom wall.
+        if (not self._stick and upper > page_size and value <= 2.0 and now > self._auto_until
+                and (now <= self._user_scroll_until or value < previous - 0.5) and self.ml is not None):
             if not self._shift_window_up() and self.ml.has_older and not self._loading_older:
                 self._cancel_kinetic()
-                widgets.run(self, self._load_older())
+                widgets.run(self, self._load_older(shift_up=True))
         elif not self._at_tail() and upper > page_size and value + page_size >= upper - 2.0:
             self._shift_window_down()
 
@@ -1188,7 +1232,7 @@ class ConversationView(Gtk.Box):
             self.list.scroll_to(idx, Gtk.ListScrollFlags.FOCUS if focus else Gtk.ListScrollFlags.NONE, None)
         return False
 
-    async def _load_older(self) -> None:
+    async def _load_older(self, shift_up: bool = False) -> None:
         if self._loading_older or self.chat is None:
             return
         self._loading_older = True
@@ -1205,8 +1249,10 @@ class ConversationView(Gtk.Box):
             if hasattr(self, "_loading_older"):
                 self._loading_older = False
         if hasattr(self, "stack") and chat is self.chat and not self._stick:
-            # Warm the newly loaded rows and keep filling until PREWARM_RADIUS rows are buffered above.
-            self._schedule_prewarm(prefetch=bool(loaded))
+            if shift_up and loaded:
+                self._shift_window_up()
+            else:
+                self._schedule_prewarm(prefetch=False)
 
     # ================================================================== header, banner, menu
     HEADER_PROPS = {"name", "show", "typing", "subject", "member-count", "avatar", "encryption-state",
@@ -1609,6 +1655,23 @@ class ConversationView(Gtk.Box):
     def react(self, m: MessageItem, emoji: str) -> None:
         widgets.run(self, self.core.messaging.react(self.chat, m, emoji), error=_("Could not react"))
 
+    def toggle_task(self, m: MessageItem, task_index: int) -> None:
+        if self.chat is None or m.retracted:
+            return
+        new_body = render.toggle_task_in_markdown(m.body, task_index)
+        if not new_body or new_body == m.body:
+            return
+        if m.outgoing:
+            widgets.run(self, self.core.messaging.correct(self.chat, m, new_body), error=_("Could not update task"))
+        else:
+            m.update(body=new_body)
+
+            async def save_local():
+                await self.core.db.run(lambda conn: conn.execute(
+                    "UPDATE messages SET body = ? WHERE id = ?", (new_body, m.id)))
+
+            widgets.run(self, save_local(), error=_("Could not save task"))
+
     def retry(self, m: MessageItem) -> None:
         widgets.run(self, self.core.messaging.retry(self.chat, m), error=_("Could not send"))
 
@@ -1659,6 +1722,11 @@ class ConversationView(Gtk.Box):
         pop = Gtk.PopoverMenu.new_from_model(menu)
         pop.set_has_arrow(button is not None)
         parent = button or row
+        if button is None and x is not None and hasattr(self, "list_overlay"):
+            ok, pt = row.compute_point(self.list_overlay, Graphene.Point().init(float(x), float(y)))
+            if ok:
+                parent = self.list_overlay
+                x, y = pt.x, pt.y
         pop.set_parent(parent)
         if button is None and x is not None:
             rect = Gdk.Rectangle()

@@ -82,6 +82,7 @@ class Sidebar(Gtk.Box):
         header.pack_end(self.main_menu_button)
         new_menu = Gio.Menu()
         new_menu.append(_("New chat"), "win.start-chat")
+        new_menu.append(_("Saved Messages"), "win.saved-messages")
         new_menu.append(_("New group"), "win.new-group")
         new_menu.append(_("Join group or channel"), "win.join-group")
         new_menu.append(_("Add contact"), "win.add-contact")
@@ -345,6 +346,7 @@ class Sidebar(Gtk.Box):
             a.connect("activate", lambda *_: cb())
             group.add_action(a)
         add("pin", lambda: widgets.run(self, self.core.chats.set_flags(chat, pinned=not chat.pinned)))
+        add("rename", lambda: self._rename(chat))
         add("archive", lambda: widgets.run(self, self.core.chats.set_flags(chat, archived=not chat.archived)))
         add("read", lambda: widgets.run(self, self.core.messaging.mark_read(chat)))
         add("mute", lambda: widgets.run(self, self.core.chats.set_flags(
@@ -353,6 +355,7 @@ class Sidebar(Gtk.Box):
         widget.insert_action_group("row", group)
         menu = Gio.Menu()
         menu.append(_("Unpin") if chat.pinned else _("Pin"), "row.pin")
+        menu.append(_("Rename…"), "row.rename")
         if chat.unread:
             menu.append(_("Mark as read"), "row.read")
         menu.append(_("Unmute") if chat.muted(int(time.time() * 1000)) else _("Mute"), "row.mute")
@@ -362,6 +365,39 @@ class Sidebar(Gtk.Box):
         pop.set_parent(widget)
         pop.connect("closed", lambda p: GLib.idle_add(p.unparent))
         pop.popup()
+
+    def _rename(self, chat: ChatItem) -> None:
+        from . import compat
+
+        dlg = compat.Dialog(_("Rename chat"), 360, 170)
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                       margin_top=12, margin_bottom=16, margin_start=16, margin_end=16)
+        group = Adw.PreferencesGroup()
+        entry = Adw.EntryRow(title=_("Name"))
+        entry.set_text(chat.name or "")
+        group.add(entry)
+        body.append(group)
+
+        def save(*_a) -> None:
+            new_name = entry.get_text().strip()
+            dlg.close()
+            widgets.run(self, self.core.chats.set_flags(chat, name=new_name))
+
+        entry.connect("entry-activated", save)
+        actions = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        cancel_btn = Gtk.Button(label=_("Cancel"))
+        cancel_btn.connect("clicked", lambda *_: dlg.close())
+        save_btn = Gtk.Button(label=_("Save"), css_classes=["suggested-action"])
+        save_btn.connect("clicked", save)
+        actions.append(cancel_btn)
+        actions.append(save_btn)
+        body.append(actions)
+        tv.set_content(body)
+        dlg.set_child(tv)
+        dlg.present(self.window)
+        entry.grab_focus()
 
     def _close(self, chat: ChatItem) -> None:
         if self.window.current_chat is chat:

@@ -9,8 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 # Inline styles
-BOLD, ITALIC, STRIKE, CODE, SPOILER, LINK, MENTION, DIRECTIVE = (
-    "bold", "italic", "strike", "code", "spoiler", "link", "mention", "directive")
+BOLD, ITALIC, STRIKE, CODE, MATH, SPOILER, LINK, MENTION, DIRECTIVE = (
+    "bold", "italic", "strike", "code", "math", "spoiler", "link", "mention", "directive")
 
 
 @dataclass(slots=True)
@@ -49,6 +49,11 @@ class Heading(Block):
 class CodeBlock(Block):
     text: str = ""
     language: str = ""
+
+
+@dataclass(slots=True)
+class MathBlock(Block):
+    text: str = ""
 
 
 @dataclass(slots=True)

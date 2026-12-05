@@ -589,7 +589,9 @@ class GuiPerfFixesTests(unittest.TestCase):
         inner = scroller.get_child()
         if isinstance(inner, Gtk.Viewport):
             inner = inner.get_child()
-        self.assertIsInstance(inner, Gtk.Label)
+        self.assertIsInstance(inner, Gtk.Box)
+        self.assertTrue(inner.get_first_child().has_css_class("code-gutter"))
+        self.assertIsInstance(inner.get_last_child(), Gtk.Label)
 
         # Code block with known language defers highlighting until idle while rooted (never calls present!)
         py_code = r.block(CodeBlock("def f():\n    return 1", "python"))
@@ -610,21 +612,63 @@ class GuiPerfFixesTests(unittest.TestCase):
                 win.set_child(None)
                 win.destroy()
 
-        # Large table defers selectable=True on cells until hovered; small table keeps selectable=True
+        # Tables render as a zebra-striped Gtk.Grid with a CSV copy header; large tables defer selectable=True
+        from ward.core.markup.tree import CODE
         small_t = Table(
-            header=[[Run("A")], [Run("B")]],
-            rows=[[[Run("1")], [Run("2")]]],
+            header=[[Run("A")], [Run("B, C")]],
+            rows=[[[Run("1")], [Run('say "hi"', frozenset({CODE}))]], [[Run("3")], [Run("4")]]],
             align=["left", "left"],
         )
-        small_sc = r.table(small_t)
+        self.assertEqual(render.table_to_csv(small_t), 'A,"B, C"\n1,"say ""hi"""\n3,4')
+        self.assertEqual(render.code_filename("python"), "snippet.py")
+        self.assertEqual(render.code_filename("bash"), "snippet.sh")
+        self.assertEqual(render.code_filename("dockerfile"), "Dockerfile")
+        self.assertEqual(render.code_filename("unknownlang"), "snippet.txt")
+        code_frame = r.code("print(1)\n", "python")
+        code_head = code_frame.get_first_child()
+        code_btns = []
+        wrap_toggle = None
+        ch = code_head.get_first_child()
+        while ch is not None:
+            if isinstance(ch, Gtk.ToggleButton):
+                wrap_toggle = ch
+                code_btns.append(ch.get_icon_name())
+            elif isinstance(ch, Gtk.Button):
+                code_btns.append(ch.get_icon_name())
+            ch = ch.get_next_sibling()
+        self.assertEqual(code_btns, ["format-justify-left-symbolic", "document-save-symbolic", "edit-copy-symbolic"])
+        self.assertIsNotNone(wrap_toggle)
+        wrap_toggle.set_active(True)
+        wrap_toggle.set_active(False)
+
+        small_frame = r.table(small_t)
+        table_head = small_frame.get_first_child()
+        table_btns = []
+        ch = table_head.get_first_child()
+        while ch is not None:
+            if isinstance(ch, Gtk.Button):
+                table_btns.append(ch.get_icon_name())
+            ch = ch.get_next_sibling()
+        self.assertEqual(table_btns, ["document-save-symbolic", "edit-copy-symbolic"])
+        small_sc = small_frame.get_last_child()
         small_grid = small_sc.get_child()
         if isinstance(small_grid, Gtk.Viewport):
             small_grid = small_grid.get_child()
         self.assertTrue(small_grid.get_child_at(0, 1).get_selectable())
+        self.assertTrue(small_grid.get_child_at(0, 1).has_css_class("row-even"))
+        self.assertTrue(small_grid.get_child_at(0, 2).has_css_class("row-odd"))
+        # Inline code cell in table gets button-1 CAPTURE click-to-copy controller
+        code_cell = small_grid.get_child_at(1, 1)
+        self.assertTrue(any(
+            isinstance(c, Gtk.GestureClick) and c.get_button() == 1
+            and c.get_propagation_phase() == Gtk.PropagationPhase.CAPTURE
+            for c in list(code_cell.observe_controllers())
+        ))
 
         big_rows = [[[Run("c_%d_%d" % (ri, ci))] for ci in range(4)] for ri in range(20)]
         big_t = Table(header=[[Run("H%d" % ci)] for ci in range(4)], rows=big_rows, align=["left"] * 4)
-        big_sc = r.table(big_t)
+        big_frame = r.table(big_t)
+        big_sc = big_frame.get_last_child()
         big_grid = big_sc.get_child()
         if isinstance(big_grid, Gtk.Viewport):
             big_grid = big_grid.get_child()
@@ -1015,6 +1059,15 @@ class GuiPerfFixesTests(unittest.TestCase):
                 view.activate_action("msg.copy-message", None)
             self.assertEqual(copied, ["world", "hello world full message"])
 
+        # selected_text() must handle Gtk.TextView (code blocks) both with and without selection
+        from ward.gui.conversation import selected_text
+        tv = Gtk.TextView()
+        buf = tv.get_buffer()
+        buf.set_text("print('hi')")
+        self.assertEqual(selected_text(tv), "")
+        buf.select_range(buf.get_start_iter(), buf.get_end_iter())
+        self.assertEqual(selected_text(tv), "print('hi')")
+
         row.unbind()
         view.show_chat(None)
 
@@ -1042,7 +1095,7 @@ class GuiPerfFixesTests(unittest.TestCase):
         self.assertEqual(children[2].get_text(), "After code")
 
     def test_view_window_stays_below_gtk_cache_cliff_and_shifts_cleanly(self):
-        from ward.gui.conversation import PREWARM_RADIUS, VIEW_INIT, VIEW_STEP, VIEW_WINDOW
+        from ward.gui.conversation import PREWARM_RADIUS, VIEW_WINDOW, VIEW_WINDOW_COMPACT
 
         view = ConversationView(self._make_window_stub())
         self.assertTrue(view.scroller.get_kinetic_scrolling())
@@ -1056,47 +1109,61 @@ class GuiPerfFixesTests(unittest.TestCase):
         view.chat = chat
         view.ml = ml
         view._view_store = Gio.ListStore(item_type=MessageItem)
-        view._reset_view_window(at_end=True, limit=VIEW_INIT)
+        view._reset_view_window(at_end=True)
 
-        # Initial open shows only VIEW_INIT (60) rows at the tail for fast chat switching
-        self.assertEqual(view._view_store.get_n_items(), VIEW_INIT)
-        self.assertEqual(view._view_offset, 400 - VIEW_INIT)
+        # Bubbles/cozy uses VIEW_WINDOW (60) rows at the tail
+        step = view._window_step()
+        self.assertEqual(VIEW_WINDOW, 60)
+        self.assertEqual(step, 30)
+        self.assertEqual(view._view_store.get_n_items(), VIEW_WINDOW)
+        self.assertEqual(view._view_offset, 400 - VIEW_WINDOW)
         self.assertTrue(view._at_tail())
-        self.assertEqual(view._view_store.get_item(VIEW_INIT - 1).id, 499)
+        self.assertEqual(view._view_store.get_item(VIEW_WINDOW - 1).id, 499)
 
-        # First wall shift expands the window by VIEW_STEP (100 -> 160 <= VIEW_WINDOW), still at tail
-        self.assertTrue(view._shift_window_up())
-        self.assertEqual(view._view_store.get_n_items(), VIEW_INIT + VIEW_STEP)
-        self.assertEqual(view._view_offset, 400 - VIEW_INIT - VIEW_STEP)
-
-        # Second wall shift caps cleanly at VIEW_WINDOW (180 < 200) and trims from the tail
+        # First wall shift loads step (30) older rows and trims 30 from the tail, staying at VIEW_WINDOW (60)
         self.assertTrue(view._shift_window_up())
         self.assertEqual(view._view_store.get_n_items(), VIEW_WINDOW)
         self.assertFalse(view._at_tail())
-        self.assertEqual(view._view_offset, 400 - VIEW_INIT - VIEW_STEP * 2)
+        self.assertEqual(view._view_offset, 400 - VIEW_WINDOW - step)
+
+        # Second wall shift keeps the window capped at VIEW_WINDOW (60)
+        self.assertTrue(view._shift_window_up())
+        self.assertEqual(view._view_store.get_n_items(), VIEW_WINDOW)
+        self.assertFalse(view._at_tail())
+        self.assertEqual(view._view_offset, 400 - VIEW_WINDOW - step * 2)
 
         # Prewarm queue covers rows both above and below the active window (up to PREWARM_RADIUS each side)
         self.assertTrue(any(idx < view._view_offset for idx in view._prewarm_indices))
         self.assertTrue(any(idx >= view._view_offset + VIEW_WINDOW for idx in view._prewarm_indices))
         self.assertLessEqual(len(view._prewarm_indices), PREWARM_RADIUS * 2)
-        # Running one batch pre-parses Markdown into render's cache
         before_rem = len(view._prewarm_indices)
         view._run_prewarm_batch()
         self.assertLess(len(view._prewarm_indices), before_rem)
 
-        # Prepending older history above the current window updates _view_offset without blowing up window size
+        # Prepending older history at pos=0 (even when _view_offset == 0) only adjusts _view_offset
+        # and must NOT replace/jump the active _view_store rows!
+        view._reset_view_window(center=0)
+        self.assertEqual(view._view_offset, 0)
+        first_id_before = view._view_store.get_item(0).id
         ml.add_many([
             MessageItem(id=1 + i, chat_id=1, timestamp=1_699_000_000_000 + i * 1000,
                         direction=0, sender="a@example.org", body=f"old {i}")
             for i in range(60)
         ])
         view._sync_view_window(ml.store, 0, 0, 60)
+        self.assertEqual(view._view_offset, 60)
         self.assertEqual(view._view_store.get_n_items(), VIEW_WINDOW)
-        self.assertEqual(view._view_offset, 400 - VIEW_INIT - VIEW_STEP * 2 + 60)
+        self.assertEqual(view._view_store.get_item(0).id, first_id_before)
 
-        # Shifting down moves back toward the tail
+        # Compact (IRC) mode uses VIEW_WINDOW_COMPACT (160) rows with step 80
+        self.settings["appearance.layout"] = "compact"
+        view._reset_view_window(at_end=True)
+        self.assertEqual(view._window_size(), VIEW_WINDOW_COMPACT)
+        self.assertEqual(view._window_step(), 80)
+        self.assertEqual(view._view_store.get_n_items(), VIEW_WINDOW_COMPACT)
+        self.assertTrue(view._shift_window_up())
+        self.assertEqual(view._view_store.get_n_items(), VIEW_WINDOW_COMPACT)
         self.assertTrue(view._shift_window_down())
-        self.assertEqual(view._view_store.get_n_items(), VIEW_WINDOW)
         self.assertTrue(view._at_tail())
         view.show_chat(None)
 
@@ -1185,6 +1252,112 @@ class GuiPerfFixesTests(unittest.TestCase):
 
         asyncio.run(run())
         view.show_chat(None)
+
+    def test_task_checkbox_toggle_markdown_and_outgoing_vs_received(self):
+        md = "```md\n- [ ] inside code\n```\n- [x] First\n- [ ] Second\n"
+        toggled_0 = render.toggle_task_in_markdown(md, 0)
+        self.assertEqual(toggled_0, "```md\n- [ ] inside code\n```\n- [ ] First\n- [ ] Second\n")
+        toggled_1 = render.toggle_task_in_markdown(toggled_0, 1)
+        self.assertEqual(toggled_1, "```md\n- [ ] inside code\n```\n- [ ] First\n- [x] Second\n")
+        self.assertIsNone(render.toggle_task_in_markdown(md, 5))
+
+        view = ConversationView(self._make_window_stub())
+        chat = ChatItem(id=1, account_id=1, jid="a@example.org", name="Alice", type="chat")
+        view.chat = chat
+        corrected = []
+        db_updates = []
+
+        async def fake_correct(c, m, body):
+            corrected.append((c, m.id, body))
+
+        async def fake_db_run(fn):
+            db_updates.append(fn)
+
+        self.core.messaging = SimpleNamespace(correct=fake_correct)
+        self.core.db = SimpleNamespace(run=fake_db_run)
+
+        m_out = MessageItem(id=10, chat_id=1, timestamp=1_700_000_000_000, direction=1,
+                            sender="me@example.org", body="- [ ] buy milk\n- [x] walk dog", is_markdown=True)
+        m_in = MessageItem(id=11, chat_id=1, timestamp=1_700_000_001_000, direction=0,
+                           sender="a@example.org", body="- [ ] check flight", is_markdown=True)
+
+        # Outgoing task toggle uses XEP-0308 core.messaging.correct
+        with mock.patch("ward.gui.widgets.run", side_effect=lambda _w, coro, **_kw: asyncio.run(coro)):
+            view.toggle_task(m_out, 0)
+            self.assertEqual(corrected, [(chat, 10, "- [x] buy milk\n- [x] walk dog")])
+            self.assertEqual(len(db_updates), 0)
+
+            # Received task toggle updates local body & DB without calling correct()
+            view.toggle_task(m_in, 0)
+            self.assertEqual(m_in.body, "- [x] check flight")
+            self.assertEqual(len(db_updates), 1)
+            self.assertEqual(len(corrected), 1)
+
+        view.show_chat(None)
+
+    def test_latex_inline_block_currency_and_widgets(self):
+        from ward.core.markup import parse as parse_markup
+        from ward.core.markup.latex import latex_to_pango, latex_to_unicode
+        from ward.core.markup.plain import to_plain
+        from ward.core.markup.tree import MATH, MathBlock, Paragraph
+
+        # Currency must NOT be parsed as LaTeX math
+        doc_price = parse_markup("Costs $5 or $10 and $20 total.", is_markdown=True)
+        self.assertEqual(len(doc_price.blocks), 1)
+        self.assertIsInstance(doc_price.blocks[0], Paragraph)
+        self.assertFalse(any(MATH in r.styles for r in doc_price.blocks[0].inlines))
+
+        # Inline $...$ and \(...\) preserve underscores and backslashes verbatim
+        doc_inline = parse_markup("Energy $E = mc^2$ and \\(\\alpha_1 + \\beta_2 \\leq \\gamma\\).", is_markdown=True)
+        math_runs = [r for r in doc_inline.blocks[0].inlines if MATH in r.styles]
+        self.assertEqual([r.text for r in math_runs], ["E = mc^2", "\\alpha_1 + \\beta_2 \\leq \\gamma"])
+        self.assertIn("<sup>2</sup>", latex_to_pango("E = mc^2"))
+        self.assertIn("α", latex_to_unicode("\\alpha_1 + \\beta_2 \\leq \\gamma"))
+        self.assertIn("≤", latex_to_unicode("\\alpha_1 + \\beta_2 \\leq \\gamma"))
+        self.assertIn("−b ±", latex_to_unicode("-b \\pm \\sqrt{b^2 - 4ac}"))
+        self.assertIn("⟹", latex_to_unicode("\\delta \\implies |f(x) - L|"))
+        self.assertIn("²", to_plain(doc_inline))
+
+        # Display math $$...$$ and \[...\] produce MathBlock and render native GTK widgets with save + copy
+        src = (
+            "Quadratic:\n\n"
+            "$$\n"
+            "x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}\n"
+            "$$\n\n"
+            "\\[\\sum_{i=1}^{n} i^2 = \\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}\\]"
+        )
+        doc_blk = parse_markup(src, is_markdown=True)
+        math_blocks = [b for b in doc_blk.blocks if isinstance(b, MathBlock)]
+        self.assertEqual(len(math_blocks), 2)
+        r = render.Renderer(dark=True)
+        built = r.build(doc_blk)
+        self.assertIsInstance(built, Gtk.Box)
+        # Check MathBlock header has save + copy buttons
+        m_widget = r.math(math_blocks[0].text)
+        self.assertTrue(m_widget.has_css_class("message-math"))
+        head = m_widget.get_first_child()
+        btns = []
+        ch = head.get_first_child()
+        while ch is not None:
+            if isinstance(ch, Gtk.Button):
+                btns.append(ch.get_icon_name())
+            ch = ch.get_next_sibling()
+        self.assertEqual(btns, ["document-save-symbolic", "edit-copy-symbolic"])
+
+    def test_silent_stanza_and_scheduled_message_lifecycle(self):
+        from xml.etree import ElementTree as ET
+        from ward.core import stanzas
+
+        el = ET.Element("{jabber:client}message", {"id": "m1", "type": "chat", "to": "b@example.org"})
+        stanzas.set_body(el, "quiet ping")
+        stanzas.add_silent(el)
+        parsed = stanzas.parse(el)
+        self.assertTrue(parsed.silent)
+        self.assertEqual(parsed.body, "quiet ping")
+
+        el_normal = ET.Element("{jabber:client}message", {"id": "m2", "type": "chat", "to": "b@example.org"})
+        stanzas.set_body(el_normal, "loud ping")
+        self.assertFalse(stanzas.parse(el_normal).silent)
 
 
 if __name__ == "__main__":

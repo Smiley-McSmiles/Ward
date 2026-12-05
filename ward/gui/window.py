@@ -256,6 +256,7 @@ class MainWindow(Adw.ApplicationWindow):
             if accels:
                 self.app.set_accels_for_action("win." + name, accels)
         add("start-chat", lambda: self._need_account() and dialogs.StartChatDialog(self).present(self), ["<Ctrl>n"])
+        add("saved-messages", self.open_saved_messages, ["<Ctrl><Shift>s"])
         add("new-group", lambda: self._need_account() and dialogs.NewGroupDialog(self).present(self),
             ["<Ctrl><Shift>n"])
         add("join-group", lambda: self._need_account() and dialogs.JoinGroupDialog(self).present(self), ["<Ctrl>j"])
@@ -339,6 +340,37 @@ class MainWindow(Adw.ApplicationWindow):
             self.show_welcome()
             return False
         return True
+
+    def open_saved_messages(self) -> None:
+        if not self._need_account():
+            return
+        accounts = self.core.accounts.list()
+        acc = None
+        af = getattr(self.sidebar, "account_filter", "")
+        if af:
+            acc = next((a for a in accounts if str(a.id) == af), None)
+        if acc is None and self.current_chat is not None:
+            acc = next((a for a in accounts if a.id == self.current_chat.account_id), None)
+        if acc is None:
+            acc = next((a for a in accounts if a.enabled), accounts[0])
+
+        async def go():
+            existing = self.core.chats.find(acc.id, acc.jid, "chat")
+            chat = await self.core.chats.get_or_create(acc.id, acc.jid, "chat", name=_("Saved Messages"))
+            updates = {}
+            if not chat.open:
+                updates["open"] = True
+            if chat.archived:
+                updates["archived"] = False
+            if not chat.name or chat.name == acc.jid:
+                updates["name"] = _("Saved Messages")
+            if existing is None and not chat.pinned:
+                updates["pinned"] = True
+            if updates:
+                await self.core.chats.set_flags(chat, **updates)
+            return chat
+
+        widgets.run(self, go(), self.show_chat)
 
     def _zoom(self, delta: int) -> None:
         cur = self.settings["appearance.text_scale"]

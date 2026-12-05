@@ -53,6 +53,7 @@ def _apply() -> None:
     if scale != 100:
         css.append(".message-text, .message-sender, .chat-row-title, .chat-row-preview, .composer-box textview, "
                    ".composer-box .dim-label { font-size: %d%%; }" % scale)
+        css.append(".message-math .math-body { font-size: %d%%; }" % round(scale * 1.12))
     if _state["font"]:
         css.append(".message-text { font-family: \"%s\"; }" % _state["font"].replace('"', ""))
     if _state["code_font"]:
@@ -69,14 +70,27 @@ def _apply() -> None:
             "  0%% { background-color: alpha(%s, 0.36); }\n"
             "  100%% { background-color: alpha(@window_fg_color, 0.09); }\n"
             "}\n"
+            "@keyframes row-fade-%s {\n"
+            "  0%% { background-color: alpha(%s, 0.36); }\n"
+            "  100%% { background-color: transparent; }\n"
+            "}\n"
             ".bubbles .message-row.outgoing.enc-flash.%s .message-content {\n"
             "  animation: bubble-fade-%s 2.5s ease-out forwards;\n"
+            "}\n"
+            ".cozy .message-row.enc-flash.%s,\n"
+            ".compact .message-row.enc-flash.%s {\n"
+            "  animation: row-fade-%s 2.5s ease-out forwards;\n"
+            "}\n"
+            ".cozy .message-row.animate-enter.enc-flash.%s,\n"
+            ".compact .message-row.animate-enter.enc-flash.%s {\n"
+            "  animation: msg-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both, row-fade-%s 2.5s ease-out forwards;\n"
             "}\n"
             "button.send-button.%s { background-color: %s; color: #ffffff; }\n"
             "button.send-button.%s:hover { background-color: shade(%s, 1.08); color: #ffffff; }\n"
             "button.send-button.%s:active { background-color: shade(%s, 0.92); color: #ffffff; }\n"
             "button.send-button.%s:disabled { background-color: alpha(%s, 0.50); color: alpha(#ffffff, 0.78); }"
-            % (cls, c, cls, c, cls, cls, cls, c, cls, c, cls, c, cls, c)
+            % (cls, c, cls, c, cls, c, cls, cls, cls, cls, cls, cls, cls, cls,
+               cls, c, cls, c, cls, c, cls, c)
         )
     new_css = "\n".join(css)
     if new_css != _last_dynamic_css:

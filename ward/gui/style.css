@@ -87,9 +87,30 @@ button.message-meta { padding: 0 4px; min-height: 0; min-width: 0; font-weight: 
 .code-block { border-radius: 8px; background-color: alpha(@window_fg_color, 0.06); }
 .code-block .code-header { font-size: 0.8em; padding: 2px 4px 2px 10px; opacity: 0.8; }
 .code-block textview, .code-block .message-code { background: none; padding: 6px 10px; font-family: monospace; }
-.message-table { border: 1px solid alpha(@window_fg_color, 0.15); border-radius: 6px; }
-.message-table label { padding: 3px 8px; }
-.message-table .header { font-weight: bold; background-color: alpha(@window_fg_color, 0.05); }
+.code-block .code-gutter { padding: 6px 6px 6px 10px; font-family: monospace; opacity: 0.45; border-right: 1px solid alpha(@window_fg_color, 0.10); }
+.message-table { border: 1px solid alpha(@window_fg_color, 0.15); border-radius: 8px; overflow: hidden; }
+.message-table .table-grid label { padding: 5px 10px; }
+.message-table .header { font-weight: bold; background-color: alpha(@window_fg_color, 0.08); }
+.message-table .row-even { background-color: transparent; }
+.message-table .row-odd { background-color: alpha(@window_fg_color, 0.04); }
+.message-math { border-radius: 8px; background-color: alpha(@window_fg_color, 0.05); }
+.message-math .code-header { font-size: 0.8em; padding: 2px 4px 2px 10px; opacity: 0.8; }
+.message-math .math-body { padding: 10px 14px 12px 14px; font-size: 1.12em; }
+.message-math .math-frac { margin: 0 3px; }
+.message-math .math-frac-bar { min-height: 1px; background-color: alpha(@window_fg_color, 0.7); margin: 2px 0; }
+.message-math .math-bigop { margin: 0 4px; }
+.message-math .math-bigop-sym { font-family: serif; font-size: 1.45em; line-height: 1.0; }
+.message-math .math-bigop-text { font-family: serif; font-size: 1.05em; }
+.message-math .math-sqrt-sym { font-family: serif; font-size: 1.15em; }
+.message-math .math-sqrt-rad { border-top: 1px solid alpha(@window_fg_color, 0.7); padding: 1px 3px 0 3px; }
+.message-math .math-delim { font-family: serif; font-size: 1.8em; font-weight: 300; opacity: 0.85; }
+.scheduled-bubble {
+  border-radius: 14px;
+  padding: 6px 12px;
+  border: 1px dashed alpha(@accent_color, 0.55);
+  background-color: alpha(@accent_bg_color, 0.10);
+}
+.scheduled-bubble:hover { background-color: alpha(@accent_bg_color, 0.16); }
 .spoiler-hint { font-size: 0.85em; opacity: 0.7; }
 
 .reaction {

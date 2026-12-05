@@ -9,17 +9,33 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable
+import csv
+import io
+import re
 
 from gi.repository import GLib, Gtk, Pango
 
 from .. import deps
 from ..core.markup import parse as parse_markup
+from ..core.markup.latex import (
+    MathBigOp,
+    MathFrac,
+    MathMatrix,
+    MathNode,
+    MathSeq,
+    MathSqrt,
+    MathSubSup,
+    _node_pango,
+    latex_to_pango,
+    parse_latex,
+)
 from ..core.markup.tree import (
     BOLD,
     CODE,
     DIRECTIVE,
     ITALIC,
     LINK,
+    MATH,
     MENTION,
     SPOILER,
     STRIKE,
@@ -28,6 +44,7 @@ from ..core.markup.tree import (
     Heading,
     Inlines,
     ListBlock,
+    MathBlock,
     Paragraph,
     Quote,
     Rule,
@@ -63,12 +80,142 @@ def parsed(key, text: str, is_markdown: bool, nicknames=None, others_markdown: b
     return doc
 
 
+_TASK_LINE_RE = re.compile(r"^((?:\s*>\s*)*\s*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\](?:\s|$).*)")
+_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
+
+
+def toggle_task_in_markdown(body: str, task_index: int) -> str | None:
+    """Flip the task_index-th Markdown task checkbox ('[ ]' <-> '[x]'), skipping fenced code blocks."""
+    if task_index < 0 or not body:
+        return None
+    lines = body.splitlines(keepends=True)
+    in_fence = False
+    seen = 0
+    for i, line in enumerate(lines):
+        stripped = line.rstrip("\r\n")
+        if _FENCE_RE.match(stripped):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = _TASK_LINE_RE.match(stripped)
+        if m:
+            if seen == task_index:
+                ending = line[len(stripped):]
+                new_mark = " " if m.group(2).lower() == "x" else "x"
+                lines[i] = m.group(1) + new_mark + m.group(3) + ending
+                return "".join(lines)
+            seen += 1
+    return None
+
+
+def table_to_csv(t: Table) -> str:
+    """Serialize a Markdown Table into RFC 4180 CSV text."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    if t.header:
+        writer.writerow(["".join(r.text for r in cell) for cell in t.header])
+    for row in t.rows:
+        writer.writerow(["".join(r.text for r in cell) for cell in row])
+    return buf.getvalue().rstrip("\n")
+
+
+_CODE_EXTENSIONS: dict[str, str] = {
+    "python": "py", "py": "py", "python3": "py",
+    "bash": "sh", "sh": "sh", "shell": "sh", "zsh": "sh", "fish": "sh",
+    "javascript": "js", "js": "js", "mjs": "js", "cjs": "js",
+    "typescript": "ts", "ts": "ts", "mts": "ts",
+    "tsx": "tsx", "jsx": "jsx",
+    "kotlin": "kt", "kt": "kt", "kts": "kts",
+    "java": "java",
+    "c": "c", "h": "h",
+    "cpp": "cpp", "c++": "cpp", "cc": "cpp", "cxx": "cpp", "hpp": "hpp",
+    "csharp": "cs", "cs": "cs", "c#": "cs",
+    "go": "go", "golang": "go",
+    "rust": "rs", "rs": "rs",
+    "ruby": "rb", "rb": "rb",
+    "php": "php",
+    "swift": "swift",
+    "dart": "dart",
+    "scala": "scala",
+    "lua": "lua",
+    "perl": "pl", "pl": "pl",
+    "r": "r",
+    "sql": "sql",
+    "html": "html", "htm": "html",
+    "css": "css", "scss": "scss", "sass": "sass",
+    "xml": "xml", "svg": "svg",
+    "json": "json", "jsonc": "json",
+    "yaml": "yaml", "yml": "yaml",
+    "toml": "toml",
+    "ini": "ini", "conf": "conf", "cfg": "cfg",
+    "markdown": "md", "md": "md",
+    "diff": "diff", "patch": "patch",
+    "powershell": "ps1", "ps1": "ps1", "pwsh": "ps1",
+    "bat": "bat", "batch": "bat", "cmd": "bat",
+    "zig": "zig",
+    "nix": "nix",
+    "haskell": "hs", "hs": "hs",
+    "elixir": "ex", "ex": "ex", "exs": "exs",
+    "clojure": "clj", "clj": "clj",
+    "proto": "proto", "protobuf": "proto",
+    "graphql": "graphql", "gql": "graphql",
+    "csv": "csv",
+    "txt": "txt", "text": "txt", "plaintext": "txt",
+}
+
+
+def code_filename(language: str) -> str:
+    """Suggested default filename for saving a fenced code block."""
+    token = (language or "").strip().lower().split()[0] if (language or "").strip() else ""
+    token = token.split("{", 1)[0].strip()
+    if token in ("dockerfile", "docker"):
+        return "Dockerfile"
+    if token in ("makefile", "make"):
+        return "Makefile"
+    ext = _CODE_EXTENSIONS.get(token, "txt")
+    return f"snippet.{ext}"
+
+
+def _save_text_dialog(parent: Gtk.Widget, text: str, filename: str, button: Gtk.Button | None = None) -> None:
+    dialog = Gtk.FileDialog(initial_name=filename)
+
+    def done(d, res):
+        try:
+            f = d.save_finish(res)
+        except GLib.Error:
+            return
+        if f is not None and f.get_path():
+            try:
+                with open(f.get_path(), "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                if button is not None:
+                    button.set_icon_name("ward-check-symbolic")
+            except OSError as e:
+                from . import compat
+                compat.toast(parent, str(e))
+
+    root = parent.get_root()
+    dialog.save(root if isinstance(root, Gtk.Window) else None, None, done)
+
+
+def _run_plain_len(r: Run) -> int:
+    if MATH in r.styles:
+        try:
+            ok, _attrs, plain, _accel = Pango.parse_markup(latex_to_pango(r.text), -1, "\0")
+            if ok:
+                return len(plain)
+        except GLib.Error:
+            pass
+    return len(r.text)
+
+
 def inline_code_ranges(runs: Inlines) -> list[tuple[int, int, str]]:
     """Character ranges of inline-code runs in the label's plain text, with their contents."""
     ranges = []
     start = 0
     for r in runs:
-        end = start + len(r.text)
+        end = start + _run_plain_len(r)
         if CODE in r.styles and r.text:
             ranges.append((start, end, r.text))
         start = end
@@ -78,8 +225,11 @@ def inline_code_ranges(runs: Inlines) -> list[tuple[int, int, str]]:
 def markup(runs: Inlines, revealed: set[int] | None = None, dark: bool = False) -> str:
     out = []
     for r in runs:
-        t = GLib.markup_escape_text(r.text)
         st = r.styles
+        if MATH in st:
+            t = latex_to_pango(r.text)
+        else:
+            t = GLib.markup_escape_text(r.text)
         if CODE in st:
             t = "<tt><span bgalpha='12%%' background='%s'>%s</span></tt>" % ("#ffffff" if dark else "#000000", t)
         if BOLD in st:
@@ -106,12 +256,15 @@ class Renderer:
 
     def __init__(self, on_link: Callable[[str, str], bool] | None = None, dark: bool = False,
                  large_emoji: bool = False, action: bool = False,
-                 on_code_copy: Callable[[str], None] | None = None):
+                 on_code_copy: Callable[[str], None] | None = None,
+                 on_task_toggle: Callable[[int], None] | None = None):
         self.on_link = on_link
         self.dark = dark
         self.large_emoji = large_emoji
         self.action = action
         self.on_code_copy = on_code_copy
+        self.on_task_toggle = on_task_toggle
+        self._task_counter = 0
 
     def build(self, doc: Document) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -122,9 +275,10 @@ class Renderer:
     def _is_inline_block(b) -> bool:
         if isinstance(b, (Paragraph, Heading)):
             return True
+        if isinstance(b, Quote):
+            return all(Renderer._is_inline_block(c) for c in b.children)
         if isinstance(b, ListBlock):
-            return all(item.checked is None and all(Renderer._is_inline_block(c) for c in item.children)
-                       for item in b.items)
+            return all(all(Renderer._is_inline_block(c) for c in item.children) for item in b.items)
         return False
 
     def _append_blocks(self, box: Gtk.Box, blocks) -> None:
@@ -133,7 +287,7 @@ class Renderer:
         def flush() -> None:
             if not pending:
                 return
-            if len(pending) == 1 and isinstance(pending[0], (Paragraph, Heading)):
+            if len(pending) == 1 and isinstance(pending[0], (Paragraph, Heading, Quote)):
                 w = self.block(pending[0])
             else:
                 w = self._merged_text(pending)
@@ -153,45 +307,85 @@ class Renderer:
 
     def _merged_text(self, blocks) -> Gtk.Label:
         all_runs: list[Run] = []
+        task_ranges: list[tuple[int, int, int]] = []
+        char_pos = [0]
+        rule_line = "────────────────────────"
+        quote_col = "#99c1f1" if self.dark else "#1c71d8"
 
-        def collect_runs(blks, depth: int = 0) -> None:
+        def push_run(r: Run) -> None:
+            all_runs.append(r)
+            char_pos[0] += _run_plain_len(r)
+
+        def push_runs(runs: Inlines) -> None:
+            for r in runs:
+                push_run(r)
+
+        def _list_prefix(lb: ListBlock, i: int, item, depth: int) -> str:
+            indent = "  " * depth
+            if item.checked is not None:
+                return "%s%s " % (indent, "☑" if item.checked else "☐")
+            return ("%s%d. " % (indent, lb.start + i)) if lb.ordered else ("%s• " % indent)
+
+        def collect_runs(blks, depth: int = 0, qdepth: int = 0) -> None:
+            qpre = "┃ " * qdepth
             for idx, b in enumerate(blks):
                 if idx > 0:
-                    all_runs.append(Run("\n" if depth > 0 else "\n\n"))
+                    push_run(Run("\n" if depth > 0 else "\n\n"))
                 if isinstance(b, Paragraph):
-                    all_runs.extend(b.inlines)
+                    if qpre:
+                        push_run(Run(qpre))
+                    push_runs(b.inlines)
                 elif isinstance(b, Heading):
-                    all_runs.extend(b.inlines)
+                    if qpre:
+                        push_run(Run(qpre))
+                    push_runs(b.inlines)
+                elif isinstance(b, Rule):
+                    if qpre:
+                        push_run(Run(qpre))
+                    push_run(Run(rule_line))
+                elif isinstance(b, Quote):
+                    collect_runs(b.children, depth, qdepth + 1)
                 elif isinstance(b, ListBlock):
                     for i, item in enumerate(b.items):
                         if i > 0:
-                            all_runs.append(Run("\n"))
-                        prefix = ("%s%d. " % ("  " * depth, b.start + i)) if b.ordered else ("%s• " % ("  " * depth))
-                        all_runs.append(Run(prefix))
-                        collect_runs(item.children, depth + 1)
+                            push_run(Run("\n"))
+                        if qpre:
+                            push_run(Run(qpre))
+                        prefix = _list_prefix(b, i, item, depth)
+                        if item.checked is not None:
+                            t_idx = self._task_counter
+                            self._task_counter += 1
+                            glyph_start = char_pos[0] + len("  " * depth)
+                            task_ranges.append((glyph_start, glyph_start + 2, t_idx))
+                        push_run(Run(prefix))
+                        collect_runs(item.children, depth + 1, qdepth)
 
-        def build_markup(blks, revealed: set[int] | None, depth: int = 0) -> str:
+        def build_markup(blks, revealed: set[int] | None, depth: int = 0, qdepth: int = 0) -> str:
             parts: list[str] = []
+            qbar = ("<span foreground='%s'>%s</span>" % (quote_col, "┃ " * qdepth)) if qdepth else ""
             for idx, b in enumerate(blks):
                 if idx > 0:
                     parts.append("\n" if depth > 0 else "\n\n")
                 if isinstance(b, Paragraph):
-                    parts.append(markup(b.inlines, revealed, self.dark))
+                    parts.append(qbar + markup(b.inlines, revealed, self.dark))
                 elif isinstance(b, Heading):
                     size = HEADING_SIZES.get(b.level, "medium")
-                    parts.append("<span size='%s' weight='bold'>%s</span>" % (
-                        size, markup(b.inlines, revealed, self.dark)))
+                    parts.append("%s<span size='%s' weight='bold'>%s</span>" % (
+                        qbar, size, markup(b.inlines, revealed, self.dark)))
+                elif isinstance(b, Rule):
+                    parts.append("%s<span foreground='#77767b'>%s</span>" % (qbar, rule_line))
+                elif isinstance(b, Quote):
+                    parts.append(build_markup(b.children, revealed, depth, qdepth + 1))
                 elif isinstance(b, ListBlock):
                     for i, item in enumerate(b.items):
                         if i > 0:
                             parts.append("\n")
-                        prefix = ("%s%d. " % ("  " * depth, b.start + i)) if b.ordered else ("%s• " % ("  " * depth))
-                        parts.append(GLib.markup_escape_text(prefix))
-                        parts.append(build_markup(item.children, revealed, depth + 1))
+                        prefix = GLib.markup_escape_text(_list_prefix(b, i, item, depth))
+                        parts.append(qbar + prefix + build_markup(item.children, revealed, depth + 1, qdepth))
             return "".join(parts)
 
         collect_runs(blocks)
-        return self.text(all_runs, markup_fn=lambda rev: build_markup(blocks, rev))
+        return self.text(all_runs, markup_fn=lambda rev: build_markup(blocks, rev), task_ranges=task_ranges)
 
     # ------------------------------------------------------------------ blocks
     def block(self, b) -> Gtk.Widget | None:
@@ -203,6 +397,8 @@ class Renderer:
                 size, markup(b.inlines, dark=self.dark)))
         if isinstance(b, CodeBlock):
             return self.code(b.text, b.language)
+        if isinstance(b, MathBlock):
+            return self.math(b.text)
         if isinstance(b, Quote):
             q = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, css_classes=["quote-block"])
             self._append_blocks(q, b.children)
@@ -235,7 +431,8 @@ class Renderer:
         return None
 
     def text(self, runs: Inlines, markup_override: str | None = None,
-             markup_fn: Callable[[set[int]], str] | None = None) -> Gtk.Label:
+             markup_fn: Callable[[set[int]], str] | None = None,
+             task_ranges: list[tuple[int, int, int]] | None = None) -> Gtk.Label:
         lbl = Gtk.Label(xalign=0, wrap=True, selectable=True, css_classes=["message-text"], hexpand=True,
                         max_width_chars=90)
         lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
@@ -266,13 +463,9 @@ class Renderer:
         if has_link:
             lbl.connect("activate-link", self._link, runs)
         if self.on_code_copy is not None and has_code:
-            ranges = inline_code_ranges(runs)
-            state = {"code": None}
-            click = Gtk.GestureClick(button=1)
-            click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-            click.connect("pressed", self._code_pressed, lbl, ranges, state)
-            click.connect("released", self._code_clicked, lbl, ranges, state)
-            lbl.add_controller(click)
+            self._attach_inline_code(lbl, runs)
+        if self.on_task_toggle is not None and task_ranges:
+            self._attach_task_toggle(lbl, task_ranges)
         if has_spoiler:
             click = Gtk.GestureClick()
 
@@ -283,6 +476,56 @@ class Renderer:
             lbl.add_controller(click)
             lbl.set_tooltip_text(_("Spoiler: click to reveal"))
         return lbl
+
+    def _attach_inline_code(self, lbl: Gtk.Label, runs: Inlines) -> None:
+        ranges = inline_code_ranges(runs)
+        if not ranges:
+            return
+        state = {"code": None}
+        click = Gtk.GestureClick(button=1)
+        click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        click.connect("pressed", self._code_pressed, lbl, ranges, state)
+        click.connect("released", self._code_clicked, lbl, ranges, state)
+        lbl.add_controller(click)
+
+    def _attach_task_toggle(self, lbl: Gtk.Label, ranges: list[tuple[int, int, int]]) -> None:
+        state: dict[str, int | None] = {"idx": None}
+        click = Gtk.GestureClick(button=1)
+        click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        click.connect("pressed", self._task_pressed, lbl, ranges, state)
+        click.connect("released", self._task_clicked, ranges, state)
+        lbl.add_controller(click)
+
+    def _task_at(self, label: Gtk.Label, ranges: list[tuple[int, int, int]], x: float, y: float) -> int | None:
+        layout = label.get_layout()
+        if layout is None:
+            return None
+        ox, oy = label.get_layout_offsets()
+        found, index, _trailing = layout.xy_to_index(int((x - ox) * Pango.SCALE),
+                                                     int((y - oy) * Pango.SCALE))
+        if not found:
+            return None
+        text = label.get_text()
+        char_index = len(text.encode("utf-8")[:max(0, index)].decode("utf-8", "ignore"))
+        for start, end, task_idx in ranges:
+            if start <= char_index < end:
+                return task_idx
+        return None
+
+    def _task_pressed(self, gesture, n_press, x, y, label, ranges, state) -> None:
+        state["idx"] = None
+        if n_press != 1:
+            return
+        idx = self._task_at(label, ranges, x, y)
+        if idx is not None:
+            state["idx"] = idx
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+
+    def _task_clicked(self, _gesture, n_press, _x, _y, _ranges, state) -> None:
+        idx = state["idx"]
+        state["idx"] = None
+        if n_press == 1 and idx is not None and self.on_task_toggle is not None:
+            self.on_task_toggle(idx)
 
     def _code_at(self, label, ranges, x, y) -> str | None:
         layout = label.get_layout()
@@ -331,27 +574,207 @@ class Renderer:
         frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["code-block"])
         head = Gtk.Box(css_classes=["code-header"])
         head.append(Gtk.Label(label=language or _("Code"), xalign=0, hexpand=True))
+        wrap_btn = Gtk.ToggleButton(icon_name="format-justify-left-symbolic", tooltip_text=_("Toggle word wrap"),
+                                    css_classes=["flat"])
+        head.append(wrap_btn)
+        filename = code_filename(language)
+        save = Gtk.Button(icon_name="document-save-symbolic", tooltip_text=_("Save as…"), css_classes=["flat"])
+        save.connect("clicked", lambda b, txt=text, fn=filename: _save_text_dialog(b, txt, fn, b))
+        head.append(save)
         copy = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text=_("Copy"), css_classes=["flat"])
         copy.connect("clicked", lambda b: (b.get_clipboard().set(text), b.set_icon_name("ward-check-symbolic")))
         head.append(copy)
         frame.append(head)
         view = None
+        is_source = False
         if language and deps.have("source"):
             try:
                 lang = _resolve_language(language)
                 if lang is not None:
                     view = _source_view(text, language, self.dark, lang=lang)
+                    is_source = True
             except Exception:
                 view = None
+        gutter = None
         if view is None:
-            view = Gtk.Label(label=text, xalign=0, selectable=True, css_classes=["message-code"])
-            view.set_wrap(False)
-        sc = _CodeScroller(view, text)
+            line_count = text.count("\n") + 1
+            gutter = Gtk.Label(
+                label="\n".join(str(i) for i in range(1, line_count + 1)),
+                xalign=1, valign=Gtk.Align.START, selectable=False, css_classes=["code-gutter"],
+            )
+            code_lbl = Gtk.Label(label=text, xalign=0, valign=Gtk.Align.START, selectable=True,
+                                 hexpand=True, css_classes=["message-code"])
+            code_lbl.set_wrap(False)
+            code_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+            row.append(gutter)
+            row.append(code_lbl)
+            sc = _CodeScroller(row, text)
+            view = code_lbl
+        else:
+            sc = _CodeScroller(view, text)
+
+        def on_wrap(btn: Gtk.ToggleButton) -> None:
+            active = btn.get_active()
+            if is_source:
+                view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR if active else Gtk.WrapMode.NONE)
+            else:
+                view.set_wrap(active)
+                if gutter is not None:
+                    gutter.set_visible(not active)
+            sc.set_policy(
+                Gtk.PolicyType.NEVER if active else Gtk.PolicyType.AUTOMATIC,
+                Gtk.PolicyType.NEVER,
+            )
+
+        wrap_btn.connect("toggled", on_wrap)
         frame.append(sc)
         return frame
 
+    def math(self, text: str) -> Gtk.Widget:
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["message-math"])
+        head = Gtk.Box(css_classes=["code-header"])
+        head.append(Gtk.Label(label=_("Math"), xalign=0, hexpand=True))
+        save = Gtk.Button(icon_name="document-save-symbolic", tooltip_text=_("Save as .tex…"), css_classes=["flat"])
+        save.connect("clicked", lambda b, txt=text: _save_text_dialog(b, txt, "formula.tex", b))
+        head.append(save)
+        copy = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text=_("Copy LaTeX"), css_classes=["flat"])
+        copy.connect("clicked", lambda b, txt=text: (
+            b.get_clipboard().set(txt), b.set_icon_name("ward-check-symbolic")))
+        head.append(copy)
+        frame.append(head)
+
+        ast = parse_latex(text)
+        inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, halign=Gtk.Align.CENTER,
+                        valign=Gtk.Align.CENTER, css_classes=["math-body"], spacing=2)
+        inner.append(self._math_widget(ast))
+        sc = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
+                                propagate_natural_width=True)
+        sc.set_child(inner)
+        _forward_wheel_to_parent(sc)
+        frame.append(sc)
+        return frame
+
+    @staticmethod
+    def _has_layout_node(node: MathNode) -> bool:
+        if isinstance(node, (MathFrac, MathBigOp, MathSqrt, MathMatrix)):
+            return True
+        if isinstance(node, MathSeq):
+            return any(Renderer._has_layout_node(x) for x in node.items)
+        if isinstance(node, MathSubSup):
+            return (Renderer._has_layout_node(node.base)
+                    or (node.sub is not None and Renderer._has_layout_node(node.sub))
+                    or (node.sup is not None and Renderer._has_layout_node(node.sup)))
+        return False
+
+    def _math_label(self, node: MathNode, size: str | None = None) -> Gtk.Label:
+        lbl = Gtk.Label(xalign=0.5, valign=Gtk.Align.CENTER, selectable=True, css_classes=["math-expr"])
+        inner = _node_pango(node)
+        if size:
+            lbl.set_markup(f"<span font_family='serif' size='{size}'>{inner}</span>")
+        else:
+            lbl.set_markup(f"<span font_family='serif'>{inner}</span>")
+        return lbl
+
+    def _math_widget(self, node: MathNode, compact: bool = False) -> Gtk.Widget:
+        if not self._has_layout_node(node):
+            return self._math_label(node, size="small" if compact else None)
+        if isinstance(node, MathSeq):
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, valign=Gtk.Align.CENTER, spacing=1)
+            run: list[MathNode] = []
+
+            def flush():
+                if run:
+                    box.append(self._math_label(MathSeq(list(run)), size="small" if compact else None))
+                    run.clear()
+
+            for item in node.items:
+                if self._has_layout_node(item):
+                    flush()
+                    box.append(self._math_widget(item, compact=compact))
+                else:
+                    run.append(item)
+            flush()
+            return box
+        if isinstance(node, MathFrac):
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER,
+                          halign=Gtk.Align.CENTER, css_classes=["math-frac"])
+            num_w = self._math_widget(node.num, compact=True)
+            num_w.set_halign(Gtk.Align.CENTER)
+            den_w = self._math_widget(node.den, compact=True)
+            den_w.set_halign(Gtk.Align.CENTER)
+            col.append(num_w)
+            col.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL, css_classes=["math-frac-bar"]))
+            col.append(den_w)
+            return col
+        if isinstance(node, MathBigOp):
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER,
+                          halign=Gtk.Align.CENTER, css_classes=["math-bigop"])
+            if node.sup is not None:
+                sup_w = self._math_widget(node.sup, compact=True)
+                sup_w.set_halign(Gtk.Align.CENTER)
+                col.append(sup_w)
+            sym = Gtk.Label(label=node.symbol, halign=Gtk.Align.CENTER, selectable=True,
+                            css_classes=["math-bigop-text" if node.is_text else "math-bigop-sym"])
+            col.append(sym)
+            if node.sub is not None:
+                sub_w = self._math_widget(node.sub, compact=True)
+                sub_w.set_halign(Gtk.Align.CENTER)
+                col.append(sub_w)
+            return col
+        if isinstance(node, MathSqrt):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, valign=Gtk.Align.CENTER, spacing=0)
+            if node.index is not None:
+                idx = self._math_label(node.index, size="x-small")
+                idx.set_valign(Gtk.Align.START)
+                row.append(idx)
+            row.append(Gtk.Label(label="√", valign=Gtk.Align.CENTER, css_classes=["math-sqrt-sym"]))
+            rad_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, valign=Gtk.Align.CENTER,
+                              css_classes=["math-sqrt-rad"])
+            rad_box.append(self._math_widget(node.radicand, compact=compact))
+            row.append(rad_box)
+            return row
+        if isinstance(node, MathMatrix):
+            outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, valign=Gtk.Align.CENTER, spacing=4)
+            if node.left:
+                outer.append(Gtk.Label(label=node.left, valign=Gtk.Align.CENTER, css_classes=["math-delim"]))
+            grid = Gtk.Grid(column_spacing=12, row_spacing=4, valign=Gtk.Align.CENTER)
+            for r_i, row_cells in enumerate(node.rows):
+                for c_i, cell in enumerate(row_cells):
+                    w = self._math_widget(cell, compact=compact)
+                    w.set_halign(Gtk.Align.CENTER)
+                    grid.attach(w, c_i, r_i, 1, 1)
+            outer.append(grid)
+            if node.right:
+                outer.append(Gtk.Label(label=node.right, valign=Gtk.Align.CENTER, css_classes=["math-delim"]))
+            return outer
+        if isinstance(node, MathSubSup):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, valign=Gtk.Align.CENTER, spacing=1)
+            row.append(self._math_widget(node.base, compact=compact))
+            scripts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+            if node.sup is not None:
+                scripts.append(self._math_widget(node.sup, compact=True))
+            if node.sub is not None:
+                scripts.append(self._math_widget(node.sub, compact=True))
+            row.append(scripts)
+            return row
+        return self._math_label(node, size="small" if compact else None)
+
     def table(self, t: Table) -> Gtk.Widget:
-        grid = Gtk.Grid(css_classes=["message-table"], column_homogeneous=False)
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["message-table"])
+        head = Gtk.Box(css_classes=["code-header"])
+        head.append(Gtk.Label(label=_("Table"), xalign=0, hexpand=True))
+        csv_text = table_to_csv(t)
+        save = Gtk.Button(icon_name="document-save-symbolic", tooltip_text=_("Save as CSV…"), css_classes=["flat"])
+        save.connect("clicked", lambda b, txt=csv_text: _save_text_dialog(b, txt, "table.csv", b))
+        head.append(save)
+        copy = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text=_("Copy as CSV"), css_classes=["flat"])
+        copy.connect("clicked", lambda b, txt=csv_text: (
+            b.get_clipboard().set(txt), b.set_icon_name("ward-check-symbolic")))
+        head.append(copy)
+        frame.append(head)
+
+        grid = Gtk.Grid(css_classes=["table-grid"], column_homogeneous=False)
         aligns = {"left": 0.0, "center": 0.5, "right": 1.0}
         dark = self.dark
         total_cells = len(t.header) + sum(len(row) for row in t.rows)
@@ -359,25 +782,34 @@ class Renderer:
         for c, cell in enumerate(t.header):
             align = aligns.get(t.align[c] if c < len(t.align) else "", 0.0)
             if len(cell) == 1 and not cell[0].styles and not cell[0].href:
-                lbl = Gtk.Label(label=cell[0].text, xalign=align, css_classes=["header"])
+                lbl = Gtk.Label(label=cell[0].text, xalign=align, hexpand=True,
+                                selectable=eager_selectable, css_classes=["header"])
             else:
-                lbl = Gtk.Label(xalign=align, css_classes=["header"])
+                lbl = Gtk.Label(xalign=align, hexpand=True, selectable=eager_selectable, css_classes=["header"])
                 lbl.set_markup(markup(cell, dark=dark))
+                if any(LINK in run.styles and run.href for run in cell):
+                    lbl.connect("activate-link", self._link, cell)
+                if self.on_code_copy is not None and any(CODE in run.styles for run in cell):
+                    self._attach_inline_code(lbl, cell)
             grid.attach(lbl, c, 0, 1, 1)
         for r, row in enumerate(t.rows, start=1):
+            row_cls = "row-odd" if (r % 2 == 0) else "row-even"
             for c, cell in enumerate(row):
                 align = aligns.get(t.align[c] if c < len(t.align) else "", 0.0)
                 if len(cell) == 1 and not cell[0].styles and not cell[0].href:
                     plain = cell[0].text
-                    lbl = Gtk.Label(label=plain, xalign=align, selectable=eager_selectable,
-                                    ellipsize=Pango.EllipsizeMode.END, max_width_chars=60)
+                    lbl = Gtk.Label(label=plain, xalign=align, hexpand=True, selectable=eager_selectable,
+                                    ellipsize=Pango.EllipsizeMode.END, max_width_chars=60, css_classes=[row_cls])
                     if len(plain) > 60:
                         lbl.set_tooltip_text(plain)
                 else:
-                    lbl = Gtk.Label(xalign=align, selectable=eager_selectable,
-                                    ellipsize=Pango.EllipsizeMode.END, max_width_chars=60)
-                    # no wrapping: the table scrolls sideways, and wrapped cells made it measure as if squeezed
+                    lbl = Gtk.Label(xalign=align, hexpand=True, selectable=eager_selectable,
+                                    ellipsize=Pango.EllipsizeMode.END, max_width_chars=60, css_classes=[row_cls])
                     lbl.set_markup(markup(cell, dark=dark))
+                    if any(LINK in run.styles and run.href for run in cell):
+                        lbl.connect("activate-link", self._link, cell)
+                    if self.on_code_copy is not None and any(CODE in run.styles for run in cell):
+                        self._attach_inline_code(lbl, cell)
                     if sum(len(run.text) for run in cell) > 60:
                         lbl.set_tooltip_text("".join(run.text for run in cell))
                 grid.attach(lbl, c, r, 1, 1)
@@ -386,7 +818,7 @@ class Renderer:
 
             def on_motion(_c, x, y) -> None:
                 target = grid.pick(x, y, Gtk.PickFlags.DEFAULT)
-                if isinstance(target, Gtk.Label) and not target.get_selectable() and not target.has_css_class("header"):
+                if isinstance(target, Gtk.Label) and not target.get_selectable():
                     target.set_selectable(True)
 
             motion.connect("motion", on_motion)
@@ -395,7 +827,8 @@ class Renderer:
                                 propagate_natural_width=True)
         sc.set_child(grid)
         _forward_wheel_to_parent(sc)
-        return sc
+        frame.append(sc)
+        return frame
 
 
 def _wheel_step(page_size: float) -> float:
@@ -563,7 +996,7 @@ def _source_view(text: str, language: str, dark: bool, lang=None, defer_highligh
     buf.set_highlight_syntax(False)
     buf.set_text(text)
     view = GtkSource.View(buffer=buf, editable=False, cursor_visible=False, monospace=True,
-                          wrap_mode=Gtk.WrapMode.NONE, css_classes=["message-code"])
+                          show_line_numbers=True, wrap_mode=Gtk.WrapMode.NONE, css_classes=["message-code"])
     if lang is not None and len(text) <= _MAX_HIGHLIGHT_CHARS:
         if defer_highlight:
             _schedule_source_highlight(view, lang)

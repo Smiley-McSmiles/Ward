@@ -492,7 +492,7 @@ class MessageRow(Gtk.Box):
         self.row.remove_css_class("animate-pending")
         self.row.remove_css_class("animate-enter")
         self.row.add_css_class("animate-enter")
-        if self.msg is not None and self.msg.outgoing:
+        if self.msg is not None and (self.msg.outgoing or self._layout in ("cozy", "compact")):
             self.row.remove_css_class("enc-flash")
             self.row.add_css_class("enc-flash")
             if getattr(self, "_flash_timer", 0):
@@ -506,6 +506,7 @@ class MessageRow(Gtk.Box):
         self._flash_timer = 0
         if hasattr(self, "row"):
             self.row.remove_css_class("enc-flash")
+            self.row.remove_css_class("animate-enter")
         return False
 
     def _vadj_settled(self) -> bool:
@@ -555,7 +556,8 @@ class MessageRow(Gtk.Box):
         self._tick_id = 0
         if hasattr(self, "row"):
             self.row.remove_css_class("animate-pending")
-            self.row.remove_css_class("animate-enter")
+            if not self.row.has_css_class("enc-flash"):
+                self.row.remove_css_class("animate-enter")
         if getattr(self, "_rebuild_queued", False) and not getattr(self, "_rebuild_idle", 0) and \
                 getattr(self, "msg", None) is not None:
             self._rebuild_idle = GLib.idle_add(self._rebuild)
@@ -870,6 +872,9 @@ class MessageRow(Gtk.Box):
             self._apply_lock_icon(icon, m)
             self._lock_icon = icon
             box.append(icon)
+        if m.extra.get("silent"):
+            box.append(Gtk.Image(icon_name="notifications-disabled-symbolic", pixel_size=12,
+                                 css_classes=["message-meta"], tooltip_text=_("Sent silently")))
         if m.edited:
             ed = Gtk.Button(label=_("edited"), css_classes=["flat", "message-meta"], valign=Gtk.Align.CENTER)
             ed.connect("clicked", lambda *_: self.view.show_edit_history(m))
@@ -919,7 +924,9 @@ class MessageRow(Gtk.Box):
         nicks = self.view.mention_names() if "@" in body else ()
         doc = render.parsed(m.id, body, m.is_markdown, nicks, settings["chats.markdown_others"])
         r = render.Renderer(on_link=self.view.on_link, dark=style.is_dark() if dark is None else dark,
-                            action=action, on_code_copy=self.view.on_code_copy)
+                            action=action, on_code_copy=self.view.on_code_copy,
+                            on_task_toggle=(lambda idx, msg=m: self.view.toggle_task(msg, idx))
+                            if hasattr(self.view, "toggle_task") else None)
         w = r.build(doc)
         if m.extra.get("unencrypted"):
             w.add_css_class("message-unencrypted")

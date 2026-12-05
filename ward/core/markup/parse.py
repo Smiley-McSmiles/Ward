@@ -14,6 +14,7 @@ from .tree import (
     CODE,
     ITALIC,
     LINK,
+    MATH,
     MENTION,
     SPOILER,
     STRIKE,
@@ -24,6 +25,7 @@ from .tree import (
     Inlines,
     ListBlock,
     ListItem,
+    MathBlock,
     Paragraph,
     Quote,
     Rule,
@@ -39,9 +41,120 @@ URL_RE = re.compile(
 _TRAILING = ".,;:!?)]}'\""
 TASK_RE = re.compile(r"^\[([ xX])\]\s+")
 _EMPTY: frozenset[str] = frozenset()
-_MD_SYNTAX_RE = re.compile(r"[*_~`\[\]<>!&\\\x85\u2028\u2029]")
+_MD_SYNTAX_RE = re.compile(r"[*_~`\[\]<>!&\\$\x85\u2028\u2029]")
 _MAX_MARKDOWN_LEN = 32_768
 _MAX_DELIM_COUNT = 2_000
+
+
+def _math_block_rule(state, startLine, endLine, silent):
+    pos = state.bMarks[startLine] + state.tShift[startLine]
+    maximum = state.eMarks[startLine]
+    if pos + 2 > maximum:
+        return False
+    src = state.src
+    opener = src[pos:pos + 2]
+    if opener == "$$":
+        closer = "$$"
+    elif opener == "\\[":
+        closer = "\\]"
+    else:
+        return False
+    if silent:
+        return True
+    first_line = src[pos + 2:maximum]
+    # Single-line $$ ... $$ or \[ ... \]
+    end_idx = first_line.find(closer)
+    if end_idx >= 0 and first_line[end_idx + 2:].strip() == "":
+        content = first_line[:end_idx].strip()
+        if not content:
+            return False
+        token = state.push("math_block", "math", 0)
+        token.block = True
+        token.content = content
+        token.map = [startLine, startLine + 1]
+        state.line = startLine + 1
+        return True
+    # Multi-line block
+    lines = [first_line] if first_line.strip() else []
+    next_line = startLine + 1
+    found = False
+    while next_line < endLine:
+        lpos = state.bMarks[next_line] + state.tShift[next_line]
+        lmax = state.eMarks[next_line]
+        line_text = src[lpos:lmax]
+        cidx = line_text.find(closer)
+        if cidx >= 0 and line_text[cidx + 2:].strip() == "":
+            before = line_text[:cidx]
+            if before.strip():
+                lines.append(before)
+            found = True
+            next_line += 1
+            break
+        lines.append(line_text)
+        next_line += 1
+    if not found:
+        return False
+    content = "\n".join(lines).strip()
+    if not content:
+        return False
+    token = state.push("math_block", "math", 0)
+    token.block = True
+    token.content = content
+    token.map = [startLine, next_line]
+    state.line = next_line
+    return True
+
+
+def _math_inline_rule(state, silent):
+    src = state.src
+    pos = state.pos
+    maximum = state.posMax
+    # \( ... \)
+    if pos + 2 < maximum and src[pos:pos + 2] == "\\(":
+        end = src.find("\\)", pos + 2, maximum)
+        if end < 0:
+            return False
+        content = src[pos + 2:end].strip()
+        if not content or "\n\n" in content:
+            return False
+        if not silent:
+            tok = state.push("math_inline", "math", 0)
+            tok.content = content
+        state.pos = end + 2
+        return True
+    # $ ... $ (strict rules to avoid currency like "$5" or "$10 and $20")
+    if src[pos] != "$":
+        return False
+    if pos > 0 and src[pos - 1] == "\\":
+        return False
+    if pos + 1 < maximum and src[pos + 1] == "$":
+        return False
+    if pos + 1 >= maximum or src[pos + 1].isspace():
+        return False
+    # Find closing unescaped '$'
+    i = pos + 1
+    while i < maximum:
+        ch = src[i]
+        if ch == "\\" and i + 1 < maximum:
+            i += 2
+            continue
+        if ch == "\n" and i + 1 < maximum and src[i + 1] == "\n":
+            return False
+        if ch == "$":
+            if i == pos + 1 or src[i - 1].isspace():
+                return False
+            if i + 1 < maximum and src[i + 1].isdigit():
+                return False
+            content = src[pos + 1:i]
+            if not content.strip():
+                return False
+            if not silent:
+                tok = state.push("math_inline", "math", 0)
+                tok.content = content
+            state.pos = i + 1
+            return True
+        i += 1
+    return False
 
 
 @cache
@@ -52,6 +165,8 @@ def _md():
     md.enable(["table", "strikethrough"])
     # Indented code blocks surprise people who indent a line in a chat; fenced code blocks are the way.
     md.disable(["code"])
+    md.block.ruler.before("fence", "math_block", _math_block_rule, {"alt": ["paragraph", "reference", "blockquote", "list"]})
+    md.inline.ruler.before("escape", "math_inline", _math_inline_rule)
     return md
 
 
@@ -139,6 +254,8 @@ def _convert(tokens) -> list[Block]:
         if typ in ("fence", "code_block"):
             lang = (t.info or "").strip().split(" ")[0] if typ == "fence" else ""
             containers[-1].append(CodeBlock(t.content[:-1] if t.content.endswith("\n") else t.content, lang))
+        elif typ == "math_block":
+            containers[-1].append(MathBlock(t.content))
         elif typ == "blockquote_open":
             q = Quote()
             containers[-1].append(q)
@@ -241,6 +358,8 @@ def _inlines(children) -> Inlines:
             add("\n")
         elif typ == "code_inline":
             add(c.content, frozenset((CODE,)))
+        elif typ == "math_inline":
+            add(c.content, frozenset((MATH,)))
         elif typ in ("strong_open", "em_open", "s_open"):
             styles.append({"strong_open": BOLD, "em_open": ITALIC, "s_open": STRIKE}[typ])
             cur_styles = frozenset(styles)
@@ -292,7 +411,7 @@ def postprocess_inlines(runs: Inlines, nicks: frozenset[str], counter: list[int]
 def _spoilers(runs: Inlines, counter: list[int]) -> Inlines:
     total = 0
     for r in runs:
-        if CODE not in r.styles and "||" in r.text:
+        if CODE not in r.styles and MATH not in r.styles and "||" in r.text:
             total += r.text.count("||")
     usable = total - (total % 2)
     if usable == 0:
@@ -301,7 +420,7 @@ def _spoilers(runs: Inlines, counter: list[int]) -> Inlines:
     seen = 0
     active = 0
     for r in runs:
-        if CODE in r.styles or "||" not in r.text:
+        if CODE in r.styles or MATH in r.styles or "||" not in r.text:
             out.append(Run(r.text, r.styles | {SPOILER}, r.href, active) if active else r)
             continue
         parts = r.text.split("||")
@@ -324,7 +443,7 @@ def _spoilers(runs: Inlines, counter: list[int]) -> Inlines:
 def _autolinks(runs: Inlines) -> Inlines:
     out: Inlines = []
     for r in runs:
-        if r.href or CODE in r.styles or (":" not in r.text and "." not in r.text):
+        if r.href or CODE in r.styles or MATH in r.styles or (":" not in r.text and "." not in r.text):
             out.append(r)
             continue
         pos = 0

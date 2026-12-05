@@ -84,6 +84,8 @@ class Notifier(GObject.Object):
     def _on_received(self, _svc, chat, msg, mode: str) -> None:
         if mode == "scrollback" or msg.outgoing or msg.kind == "system" or msg.retracted:
             return
+        if msg.extra.get("silent"):
+            return
         if not self.settings["notify.enabled"]:
             return
         if self.core.is_viewing(chat) and self.core.window_focused:

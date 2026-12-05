@@ -43,6 +43,7 @@ NS_ESFS = "urn:xmpp:esfs:0"
 NS_OCCUPANT_ID = "urn:xmpp:occupant-id:0"
 NS_REFERENCE = "urn:xmpp:reference:0"
 NS_MUC_USER = "http://jabber.org/protocol/muc#user"
+NS_SILENT = "urn:ward:silent:0"
 NS_CONFERENCE = "jabber:x:conference"
 NS_EME = "urn:xmpp:eme:0"
 NS_PQ = "urn:ward:pq:0"
@@ -58,7 +59,7 @@ SCE_CONTENT = {
     "{%s}body" % NS_CLIENT, "{%s}subject" % NS_CLIENT, "{%s}thread" % NS_CLIENT,
     "{%s}replace" % NS_CORRECT, "{%s}retract" % NS_RETRACT, "{%s}reactions" % NS_REACTIONS,
     "{%s}reply" % NS_REPLY, "{%s}fallback" % NS_FALLBACK, "{%s}x" % NS_OOB, "{%s}file-sharing" % NS_SFS,
-    "{%s}markdown" % NS_MARKDOWN, "{%s}reference" % NS_REFERENCE, "{%s}spoiler" % NS_SPOILER,
+    "{%s}markdown" % NS_MARKDOWN, "{%s}silent" % NS_SILENT, "{%s}reference" % NS_REFERENCE, "{%s}spoiler" % NS_SPOILER,
     "{%s}active" % NS_CHATSTATES, "{%s}composing" % NS_CHATSTATES, "{%s}paused" % NS_CHATSTATES,
     "{%s}inactive" % NS_CHATSTATES, "{%s}gone" % NS_CHATSTATES,
     "{%s}markable" % NS_MARKERS, "{%s}displayed" % NS_MARKERS, "{%s}received" % NS_MARKERS,
@@ -197,6 +198,7 @@ class ParsedMessage:
     omemo: ET.Element | None = None
     openpgp: ET.Element | None = None
     markdown: bool = False
+    silent: bool = False
     hints: set[str] = field(default_factory=set)
     error: tuple[str, str] | None = None
     spoiler: str | None = None
@@ -405,6 +407,8 @@ def parse(el: ET.Element) -> ParsedMessage:
             m.openpgp = child
         elif tag == q(NS_MARKDOWN, "markdown"):
             m.markdown = True
+        elif tag == q(NS_SILENT, "silent"):
+            m.silent = True
         elif tag == q(NS_SPOILER, "spoiler"):
             m.spoiler = child.text or ""
         elif tag == q(NS_NICK, "nick"):
@@ -508,6 +512,10 @@ def add_hint(el: ET.Element, hint: str) -> None:
 
 def add_markdown_flag(el: ET.Element) -> None:
     _sub(el, NS_MARKDOWN, "markdown")
+
+
+def add_silent(el: ET.Element) -> None:
+    _sub(el, NS_SILENT, "silent")
 
 
 def add_eme(el: ET.Element, namespace: str, name: str) -> None:
