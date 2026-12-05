@@ -82,6 +82,17 @@ class MessageRow(Gtk.Box):
         self._showing_failed = False
         self._showing_edited = False
         self._att_pics: list[Gtk.Picture] = []
+        self._fast_active = False
+        self._fast_date_lbl: Gtk.Label | None = None
+        self._fast_wrap: Gtk.Box | None = None
+        self._fast_col: Gtk.Box | None = None
+        self._fast_text_lbl: Gtk.Label | None = None
+        self._fast_meta: Gtk.Box | None = None
+        self._fast_clock_lbl: Gtk.Label | None = None
+        self._fast_lock_icon: Gtk.Image | None = None
+        self._fast_status_icon: Gtk.Widget | None = None
+        self._fast_lock_kind = ""
+        self._fast_showing_edited = False
         # the content is wrapped so a newly sent or received message can slide up into its place
         self.reveal = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.NONE, transition_duration=200,
                                    overflow=Gtk.Overflow.VISIBLE)
@@ -99,6 +110,7 @@ class MessageRow(Gtk.Box):
         motion.connect("leave", lambda *_: self._hover(False))
         self.add_controller(motion)
         click = Gtk.GestureClick(button=3)
+        click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         click.connect("pressed", self._on_right_click)
         self.add_controller(click)
         press = Gtk.GestureLongPress()
@@ -156,6 +168,14 @@ class MessageRow(Gtk.Box):
         self._expanded = False
         self._rebuild_queued = False
         self._reset_dirty()
+        if self._fast_active:
+            if self._reactions_widget is not None and self._fast_col is not None and \
+                    self._reactions_widget.get_parent() is self._fast_col:
+                self._fast_col.remove(self._reactions_widget)
+            self._fast_lock_icon = self._lock_icon
+            self._fast_status_icon = self._status_icon
+            self._fast_lock_kind = self._lock_kind
+            self._fast_showing_edited = self._showing_edited
         self._clear_build_refs()
         if self._rebuild_idle:
             GLib.source_remove(self._rebuild_idle)
@@ -546,8 +566,124 @@ class MessageRow(Gtk.Box):
             self.view._queue_settle_bottom()
 
     # ------------------------------------------------------------------ building
+    def _try_build_fast_bubble(self, m: MessageItem, prev: MessageItem | None) -> bool:
+        settings = self.view.settings
+        if settings["appearance.layout"] != "bubbles" or m.kind != "text" or m.retracted:
+            return False
+        if m.attachments or m.reply_to or m.reactions or (m.status == STATUS_FAILED and m.outgoing):
+            return False
+        if m.extra.get("decrypt_error") or m.extra.get("unencrypted") or m.extra.get("spoiler") is not None:
+            return False
+        if self.view.first_unread_id and m.id == self.view.first_unread_id:
+            return False
+        chat_type = self.view.chat.type if self.view.chat is not None else "chat"
+        show_avatar = settings["appearance.avatars"] == "always" or (
+            settings["appearance.avatars"] == "groups" and chat_type == "groupchat")
+        if (show_avatar or chat_type == "groupchat") and not m.outgoing:
+            return False
+        body = m.body
+        if not body or not body.strip():
+            return False
+        limit = int(settings["chats.collapse_after"] or 0)
+        if limit and body.count("\n") > limit:
+            return False
+        if emoji_only(body) and settings["appearance.large_emoji"]:
+            return False
+        nicks = self.view.mention_names() if "@" in body else ()
+        doc = render.parsed(m.id, body, m.is_markdown, nicks, settings["chats.markdown_others"])
+        if len(doc.blocks) != 1 or not isinstance(doc.blocks[0], render.Paragraph):
+            return False
+        runs = doc.blocks[0].inlines
+        if len(runs) != 1 or runs[0].styles or runs[0].href:
+            return False
+        plain_text = runs[0].text
+
+        # Disconnect any stale attachment handlers before reusing the row
+        for att, handler in self._att_handlers:
+            if GObject.signal_handler_is_connected(att, handler):
+                att.disconnect(handler)
+        self._att_handlers = []
+        self._clear_build_refs()
+        self._layout = "bubbles"
+
+        if not self._fast_active:
+            widgets.clear(self.separator)
+            widgets.clear(self.row)
+            self._fast_date_lbl = Gtk.Label(css_classes=["date-separator"], visible=False)
+            self.separator.append(self._fast_date_lbl)
+            self._fast_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, halign=Gtk.Align.FILL)
+            self._fast_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=False,
+                                     css_classes=["message-content"])
+            self._fast_text_lbl = Gtk.Label(xalign=0, wrap=True, selectable=True, css_classes=["message-text"],
+                                            hexpand=True, max_width_chars=90)
+            self._fast_text_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            self._fast_meta = Gtk.Box(spacing=4, halign=Gtk.Align.END)
+            self._fast_clock_lbl = Gtk.Label(css_classes=["message-time"])
+            self._fast_meta.append(self._fast_clock_lbl)
+            self._fast_col.append(self._fast_text_lbl)
+            self._fast_col.append(self._fast_meta)
+            self._fast_wrap.append(self._fast_col)
+            self.row.append(self._fast_wrap)
+            self.row.set_halign(Gtk.Align.FILL)
+            self._fast_lock_icon = None
+            self._fast_status_icon = None
+            self._fast_lock_kind = ""
+            self._fast_showing_edited = False
+            self._fast_active = True
+
+        show_date = prev is None or not widgets.same_day(prev.timestamp, m.timestamp)
+        if show_date:
+            self._fast_date_lbl.set_text(widgets.day_label(m.timestamp))
+        self._fast_date_lbl.set_visible(show_date)
+
+        cont = continues(prev, m)
+        for cls, want in (("first", not cont), ("outgoing", bool(m.outgoing)), ("selected", bool(m.selected)),
+                          ("highlight", self.view.highlight_id == m.id), ("mention", bool(m.mentions_me)),
+                          ("hovered", False)):
+            if want:
+                if not self.row.has_css_class(cls):
+                    self.row.add_css_class(cls)
+            elif self.row.has_css_class(cls):
+                self.row.remove_css_class(cls)
+
+        self._fast_wrap.set_margin_start(48 if m.outgoing else 0)
+        self._fast_wrap.set_margin_end(0 if m.outgoing else 48)
+        self._fast_col.set_halign(Gtk.Align.END if m.outgoing else Gtk.Align.START)
+        if self._fast_text_lbl.get_text() != plain_text:
+            self._fast_text_lbl.set_text(plain_text)
+        self._fast_text_lbl.select_region(0, 0)
+        self._fast_clock_lbl.set_text(widgets.clock(m.timestamp, settings))
+
+        self._col = self._fast_col
+        self._meta_container = self._fast_meta
+        self._meta_anchor = self._fast_clock_lbl
+        self._bubbles_meta = self._fast_meta
+        self._lock_icon = self._fast_lock_icon
+        self._status_icon = self._fast_status_icon
+        self._lock_kind = self._fast_lock_kind
+        self._showing_edited = self._fast_showing_edited
+        self._update_meta_in_place()
+        self._fast_lock_icon = self._lock_icon
+        self._fast_status_icon = self._status_icon
+        self._fast_lock_kind = self._lock_kind
+        self._fast_showing_edited = self._showing_edited
+        return True
+
     def _build(self, prev: MessageItem | None) -> None:
         m = self.msg
+        if self._try_build_fast_bubble(m, prev):
+            return
+        self._fast_active = False
+        self._fast_date_lbl = None
+        self._fast_wrap = None
+        self._fast_col = None
+        self._fast_text_lbl = None
+        self._fast_meta = None
+        self._fast_clock_lbl = None
+        self._fast_lock_icon = None
+        self._fast_status_icon = None
+        self._fast_lock_kind = ""
+        self._fast_showing_edited = False
         # Every build creates new widgets and connects a fresh handler to each attachment. Dropping the old
         # ones here matters: a row is rebuilt on every status or reaction change, and the handlers used to pile
         # up on the attachment (each one pointing at a widget that no longer exists), so one more rebuild ran
@@ -954,7 +1090,9 @@ class MessageRow(Gtk.Box):
             self.time_hover.set_opacity(1 if inside else 0)
 
     def _on_right_click(self, gesture, n, x, y) -> None:
-        if self.msg is not None:
+        if self.msg is not None and self.msg.kind != "status":
+            # Claim in CAPTURE phase so child selectable labels / code views don't show GTK's own menu.
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
             self.view.message_menu(self, self.msg, x, y)
 
 

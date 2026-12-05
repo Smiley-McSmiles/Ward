@@ -903,6 +903,230 @@ class GuiPerfFixesTests(unittest.TestCase):
         self.assertFalse(view._stick)
         view.show_chat(None)
 
+    def test_hover_bar_locks_while_emoji_picker_is_open(self):
+        view = ConversationView(self._make_window_stub())
+        m1 = MessageItem(id=1, chat_id=1, timestamp=1_700_000_000_000, direction=0, sender="a@example.org", body="first")
+        m2 = MessageItem(id=2, chat_id=1, timestamp=1_700_000_001_000, direction=0, sender="a@example.org", body="second")
+        r1 = SimpleNamespace(msg=m1, row=Gtk.Box())
+        r2 = SimpleNamespace(msg=m2, row=Gtk.Box())
+        r_status = SimpleNamespace(msg=MessageItem(id=3, chat_id=1, timestamp=1_700_000_002_000, kind="status"), row=Gtk.Box())
+
+        view.on_row_hover(r2, True)
+        self.assertIs(view._hover_row, r2)
+        self.assertIs(view._hover_msg, m2)
+        self.assertTrue(view.hover_bar.get_visible())
+        self.assertTrue(r2.row.has_css_class("hovered"))
+
+        # Simulate opening the emoji picker via the "Add reaction" MenuButton
+        self.assertIsNotNone(view._hover_react_btn)
+        picker_open = True
+        orig_btn = view._hover_react_btn
+        view._hover_react_btn = SimpleNamespace(get_active=lambda: picker_open)
+        # Moving the pointer off r2 across the gap onto r1 or a status row must NOT move or hide the bar
+        view.on_row_hover(r2, False)
+        view.on_row_hover(r1, True)
+        self.assertIs(view._hover_row, r2)
+        self.assertIs(view._hover_msg, m2)
+        self.assertTrue(r2.row.has_css_class("hovered"))
+        self.assertFalse(r1.row.has_css_class("hovered"))
+
+        view.on_row_hover(r_status, True)
+        self.assertIs(view._hover_row, r2)
+        self.assertTrue(view.hover_bar.get_visible())
+
+        # _check_hover_hide must not hide while the picker is still active
+        view._check_hover_hide()
+        self.assertIs(view._hover_row, r2)
+        self.assertTrue(view.hover_bar.get_visible())
+
+        # Once the picker closes (Escape / click outside), _check_hover_hide releases and hides the bar
+        picker_open = False
+        view._check_hover_hide()
+        view._hover_react_btn = orig_btn
+        self.assertIsNone(view._hover_row)
+        self.assertIsNone(view._hover_msg)
+        self.assertFalse(view.hover_bar.get_visible())
+        self.assertFalse(r2.row.has_css_class("hovered"))
+
+        # Hovering r1 works normally again
+        view.on_row_hover(r1, True)
+        self.assertIs(view._hover_row, r1)
+        self.assertIs(view._hover_msg, m1)
+        view.show_chat(None)
+
+    def test_message_menu_copy_selection_and_copy_message_and_capture_right_click(self):
+        from ward.gui import widgets
+
+        view = ConversationView(self._make_window_stub())
+        view.chat = SimpleNamespace(type="chat", jid="a@example.org", name="Alice", avatar="")
+        m = MessageItem(id=1, chat_id=1, timestamp=1_700_000_000_000, direction=0,
+                        sender="a@example.org", body="hello world full message")
+        row = MessageRow(view)
+        row.bind(m, None)
+
+        # Right-click gesture on MessageRow must be in CAPTURE phase so Gtk.Label doesn't show its own menu
+        right_clicks = [
+            c for c in list(row.observe_controllers())
+            if isinstance(c, Gtk.GestureClick) and c.get_button() == 3
+        ]
+        self.assertEqual(len(right_clicks), 1)
+        self.assertEqual(right_clicks[0].get_propagation_phase(), Gtk.PropagationPhase.CAPTURE)
+
+        # Capture menu items passed to Gtk.PopoverMenu.new_from_model
+        captured_menus = []
+        orig_new = Gtk.PopoverMenu.new_from_model
+
+        def capture_menu(model):
+            captured_menus.append(model)
+            return orig_new(model)
+
+        def labels_in(menu):
+            out = []
+            for i in range(menu.get_n_items()):
+                sub = menu.get_item_link(i, Gio.MENU_LINK_SECTION)
+                if sub is not None:
+                    out.extend(labels_in(sub))
+                else:
+                    lbl = menu.get_item_attribute_value(i, Gio.MENU_ATTRIBUTE_LABEL, GLib.VariantType("s"))
+                    act = menu.get_item_attribute_value(i, Gio.MENU_ATTRIBUTE_ACTION, GLib.VariantType("s"))
+                    out.append((lbl.get_string() if lbl else "", act.get_string() if act else ""))
+            return out
+
+        with mock.patch.object(Gtk.PopoverMenu, "new_from_model", side_effect=capture_menu), \
+             mock.patch.object(Gtk.PopoverMenu, "popup"):
+            # Without selection: "Copy text" only
+            view.message_menu(row, m, 10, 10)
+            items_no_sel = labels_in(captured_menus[-1])
+            self.assertIn(("Copy text", "msg.copy"), items_no_sel)
+            self.assertNotIn(("Copy selection", "msg.copy"), items_no_sel)
+            self.assertNotIn(("Copy message", "msg.copy-message"), items_no_sel)
+
+            # With selection: "Copy selection" followed immediately by "Copy message"
+            with mock.patch("ward.gui.conversation.selected_text", return_value="world"):
+                view.message_menu(row, m, 10, 10)
+            items_sel = labels_in(captured_menus[-1])
+            idx_sel = items_sel.index(("Copy selection", "msg.copy"))
+            self.assertEqual(items_sel[idx_sel + 1], ("Copy message", "msg.copy-message"))
+
+            # Triggering msg.copy-message copies full m.body while msg.copy copies selection
+            copied = []
+            with mock.patch.object(widgets, "copy_text", side_effect=lambda _w, t: copied.append(t)):
+                view.activate_action("msg.copy", None)
+                view.activate_action("msg.copy-message", None)
+            self.assertEqual(copied, ["world", "hello world full message"])
+
+        row.unbind()
+        view.show_chat(None)
+
+    def test_markdown_merges_headings_paragraphs_and_lists_into_single_label(self):
+        r = render.Renderer(on_link=lambda *_a: False, on_code_copy=lambda *_a: None)
+        doc = parse_markdown("# Title\n\nFirst para\n\n- one\n- two\n\n```py\nx = 1\n```\n\nAfter code")
+        box = r.build(doc)
+        children = []
+        c = box.get_first_child()
+        while c is not None:
+            children.append(c)
+            c = c.get_next_sibling()
+        # Heading + Paragraph + ListBlock -> 1 Gtk.Label; CodeBlock -> 1 Box; trailing Paragraph -> 1 Gtk.Label
+        self.assertEqual(len(children), 3)
+        self.assertIsInstance(children[0], Gtk.Label)
+        self.assertTrue(children[0].get_selectable())
+        txt = children[0].get_text()
+        self.assertIn("Title", txt)
+        self.assertIn("First para", txt)
+        self.assertIn("• one", txt)
+        self.assertIn("• two", txt)
+        self.assertIsInstance(children[1], Gtk.Box)
+        self.assertTrue(children[1].has_css_class("code-block"))
+        self.assertIsInstance(children[2], Gtk.Label)
+        self.assertEqual(children[2].get_text(), "After code")
+
+    def test_view_window_stays_below_gtk_cache_cliff_and_shifts_cleanly(self):
+        from ward.gui.conversation import PREWARM_RADIUS, VIEW_STEP, VIEW_WINDOW
+
+        view = ConversationView(self._make_window_stub())
+        self.assertTrue(view.scroller.get_kinetic_scrolling())
+        chat = ChatItem(id=1, account_id=1, jid="a@example.org", name="Alice", type="chat")
+        ml = MessageList(chat)
+        ml.add_many([
+            MessageItem(id=100 + i, chat_id=1, timestamp=1_700_000_000_000 + i * 1000,
+                        direction=i % 2, sender="a@example.org", body=f"msg **bold** {i}", is_markdown=True)
+            for i in range(400)
+        ])
+        view.chat = chat
+        view.ml = ml
+        view._view_store = Gio.ListStore(item_type=MessageItem)
+        view._reset_view_window(at_end=True)
+
+        # Window stays strictly <= VIEW_WINDOW (180 < 200) and starts at the tail
+        self.assertEqual(view._view_store.get_n_items(), VIEW_WINDOW)
+        self.assertEqual(view._view_offset, 400 - VIEW_WINDOW)
+        self.assertTrue(view._at_tail())
+        self.assertEqual(view._view_store.get_item(VIEW_WINDOW - 1).id, 499)
+
+        # Shifting up slides the window backward by VIEW_STEP without exceeding VIEW_WINDOW
+        self.assertTrue(view._shift_window_up())
+        self.assertEqual(view._view_store.get_n_items(), VIEW_WINDOW)
+        self.assertFalse(view._at_tail())
+        self.assertEqual(view._view_offset, 400 - VIEW_WINDOW - VIEW_STEP)
+
+        # Prewarm queue covers rows both above and below the active window (up to PREWARM_RADIUS each side)
+        self.assertTrue(any(idx < view._view_offset for idx in view._prewarm_indices))
+        self.assertTrue(any(idx >= view._view_offset + VIEW_WINDOW for idx in view._prewarm_indices))
+        self.assertLessEqual(len(view._prewarm_indices), PREWARM_RADIUS * 2)
+        # Running one batch pre-parses Markdown into render's cache
+        before_rem = len(view._prewarm_indices)
+        view._run_prewarm_batch()
+        self.assertLess(len(view._prewarm_indices), before_rem)
+
+        # Prepending older history above the current window updates _view_offset without blowing up window size
+        ml.add_many([
+            MessageItem(id=1 + i, chat_id=1, timestamp=1_699_000_000_000 + i * 1000,
+                        direction=0, sender="a@example.org", body=f"old {i}")
+            for i in range(60)
+        ])
+        view._sync_view_window(ml.store, 0, 0, 60)
+        self.assertEqual(view._view_store.get_n_items(), VIEW_WINDOW)
+        self.assertEqual(view._view_offset, 400 - VIEW_WINDOW - VIEW_STEP + 60)
+
+        # Shifting down moves back toward the tail
+        self.assertTrue(view._shift_window_down())
+        self.assertEqual(view._view_store.get_n_items(), VIEW_WINDOW)
+        self.assertTrue(view._at_tail())
+        view.show_chat(None)
+
+    def test_message_row_recycles_fast_bubble_widgets_across_rebinds(self):
+        self.settings["appearance.layout"] = "bubbles"
+        self.settings["appearance.avatars"] = "never"
+        view = _FakeRowView(self.settings)
+        row = MessageRow(view)
+
+        m1 = MessageItem(id=1, chat_id=1, timestamp=1_700_000_000_000, direction=1,
+                         sender="me@example.org", body="first plain message")
+        m2 = MessageItem(id=2, chat_id=1, timestamp=1_700_000_010_000, direction=0,
+                         sender="bob@example.org", body="second plain message")
+        m_md = MessageItem(id=3, chat_id=1, timestamp=1_700_000_020_000, direction=0,
+                           sender="bob@example.org", body="**bold** markdown", is_markdown=True)
+
+        row.bind(m1, None)
+        self.assertTrue(row._fast_active)
+        col1 = row._fast_col
+        lbl1 = row._fast_text_lbl
+        self.assertEqual(lbl1.get_text(), "first plain message")
+
+        # Rebinding to another plain bubble reuses the exact same widgets in place
+        row.bind(m2, m1)
+        self.assertTrue(row._fast_active)
+        self.assertIs(row._fast_col, col1)
+        self.assertIs(row._fast_text_lbl, lbl1)
+        self.assertEqual(lbl1.get_text(), "second plain message")
+
+        # Binding a rich Markdown message falls back cleanly to the full builder
+        row.bind(m_md, m2)
+        self.assertFalse(row._fast_active)
+        self.assertIsNot(row._col, col1)
+        row.unbind()
+
 
 if __name__ == "__main__":
     unittest.main()

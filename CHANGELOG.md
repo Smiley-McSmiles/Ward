@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.1.3 (2026-12-04)
+
+- **Long-chat scroll stability & recycling**: Add a 180-item sliding window (`VIEW_WINDOW = 180`, `VIEW_STEP = 100`) to keep `Gtk.ListView` below GTK 4's 200-item estimation oscillation threshold, cancel kinetic momentum cleanly at window walls, prewarm ±200 adjacent messages (Markdown & image/video thumbnails) in the background, and recycle plain-text `MessageRow` bubble widgets in place.
+- **Unified message context menu & selection**: Claim right-clicks on `MessageRow` in `CAPTURE` phase so child labels/code views never pop up GTK's generic menu, add **Copy message** right below **Copy selection** when text is selected (including in code blocks), and merge consecutive non-code Markdown blocks (headings, paragraphs, lists) into a single selectable label.
+- **Quick reaction bar lock**: Lock the floating quick reaction bar to its active message while the emoji picker popover is open so moving the pointer across the gap cannot jump it to another message.
+
 ## v1.1.2 (2026-12-04)
 
 Ward 1.1.2 makes **Bubbles** the default message layout, adds customizable encryption-based bubble colors (and matching send button colors) with a smooth fade-out animation for sent messages, eliminates the 1-frame scroll/snap stutter on encrypted message sends, and preserves kinetic scroll momentum in large chats.

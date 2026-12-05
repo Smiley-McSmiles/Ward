@@ -31,6 +31,7 @@ from ..core.markup.tree import (
     Paragraph,
     Quote,
     Rule,
+    Run,
     Table,
 )
 from ..i18n import _
@@ -114,11 +115,83 @@ class Renderer:
 
     def build(self, doc: Document) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        for b in doc.blocks:
-            w = self.block(b)
+        self._append_blocks(box, doc.blocks)
+        return box
+
+    @staticmethod
+    def _is_inline_block(b) -> bool:
+        if isinstance(b, (Paragraph, Heading)):
+            return True
+        if isinstance(b, ListBlock):
+            return all(item.checked is None and all(Renderer._is_inline_block(c) for c in item.children)
+                       for item in b.items)
+        return False
+
+    def _append_blocks(self, box: Gtk.Box, blocks) -> None:
+        pending: list = []
+
+        def flush() -> None:
+            if not pending:
+                return
+            if len(pending) == 1 and isinstance(pending[0], (Paragraph, Heading)):
+                w = self.block(pending[0])
+            else:
+                w = self._merged_text(pending)
             if w is not None:
                 box.append(w)
-        return box
+            pending.clear()
+
+        for b in blocks:
+            if self._is_inline_block(b):
+                pending.append(b)
+            else:
+                flush()
+                w = self.block(b)
+                if w is not None:
+                    box.append(w)
+        flush()
+
+    def _merged_text(self, blocks) -> Gtk.Label:
+        all_runs: list[Run] = []
+
+        def collect_runs(blks, depth: int = 0) -> None:
+            for idx, b in enumerate(blks):
+                if idx > 0:
+                    all_runs.append(Run("\n" if depth > 0 else "\n\n"))
+                if isinstance(b, Paragraph):
+                    all_runs.extend(b.inlines)
+                elif isinstance(b, Heading):
+                    all_runs.extend(b.inlines)
+                elif isinstance(b, ListBlock):
+                    for i, item in enumerate(b.items):
+                        if i > 0:
+                            all_runs.append(Run("\n"))
+                        prefix = ("%s%d. " % ("  " * depth, b.start + i)) if b.ordered else ("%s• " % ("  " * depth))
+                        all_runs.append(Run(prefix))
+                        collect_runs(item.children, depth + 1)
+
+        def build_markup(blks, revealed: set[int] | None, depth: int = 0) -> str:
+            parts: list[str] = []
+            for idx, b in enumerate(blks):
+                if idx > 0:
+                    parts.append("\n" if depth > 0 else "\n\n")
+                if isinstance(b, Paragraph):
+                    parts.append(markup(b.inlines, revealed, self.dark))
+                elif isinstance(b, Heading):
+                    size = HEADING_SIZES.get(b.level, "medium")
+                    parts.append("<span size='%s' weight='bold'>%s</span>" % (
+                        size, markup(b.inlines, revealed, self.dark)))
+                elif isinstance(b, ListBlock):
+                    for i, item in enumerate(b.items):
+                        if i > 0:
+                            parts.append("\n")
+                        prefix = ("%s%d. " % ("  " * depth, b.start + i)) if b.ordered else ("%s• " % ("  " * depth))
+                        parts.append(GLib.markup_escape_text(prefix))
+                        parts.append(build_markup(item.children, revealed, depth + 1))
+            return "".join(parts)
+
+        collect_runs(blocks)
+        return self.text(all_runs, markup_fn=lambda rev: build_markup(blocks, rev))
 
     # ------------------------------------------------------------------ blocks
     def block(self, b) -> Gtk.Widget | None:
@@ -132,10 +205,7 @@ class Renderer:
             return self.code(b.text, b.language)
         if isinstance(b, Quote):
             q = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, css_classes=["quote-block"])
-            for c in b.children:
-                w = self.block(c)
-                if w is not None:
-                    q.append(w)
+            self._append_blocks(q, b.children)
             return q
         if isinstance(b, ListBlock):
             # boxes, not a Gtk.Grid: a grid measures its height at its narrowest, so wrapping text inside it
@@ -164,16 +234,17 @@ class Renderer:
             return Gtk.Separator(margin_top=4, margin_bottom=4)
         return None
 
-    def text(self, runs: Inlines, markup_override: str | None = None) -> Gtk.Label:
+    def text(self, runs: Inlines, markup_override: str | None = None,
+             markup_fn: Callable[[set[int]], str] | None = None) -> Gtk.Label:
         lbl = Gtk.Label(xalign=0, wrap=True, selectable=True, css_classes=["message-text"], hexpand=True,
                         max_width_chars=90)
         lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         # focusable, or a selection could not be copied with Ctrl+C
         if self.action:
             lbl.add_css_class("action")
-        if markup_override is None and not runs:
+        if markup_override is None and markup_fn is None and not runs:
             return lbl
-        if markup_override is None and len(runs) == 1 and not runs[0].styles and not runs[0].href:
+        if markup_override is None and markup_fn is None and len(runs) == 1 and not runs[0].styles and not runs[0].href:
             lbl.set_text(runs[0].text)
             return lbl
         has_link = False
@@ -188,7 +259,10 @@ class Renderer:
             if SPOILER in st:
                 has_spoiler = True
         revealed: set[int] = set()
-        lbl.set_markup(markup_override if markup_override is not None else markup(runs, revealed, self.dark))
+        if markup_fn is not None:
+            lbl.set_markup(markup_fn(revealed))
+        else:
+            lbl.set_markup(markup_override if markup_override is not None else markup(runs, revealed, self.dark))
         if has_link:
             lbl.connect("activate-link", self._link, runs)
         if self.on_code_copy is not None and has_code:
@@ -204,7 +278,7 @@ class Renderer:
 
             def reveal(*_a):
                 revealed.update(r.spoiler_id for r in runs if SPOILER in r.styles)
-                lbl.set_markup(markup(runs, revealed, self.dark))
+                lbl.set_markup(markup_fn(revealed) if markup_fn is not None else markup(runs, revealed, self.dark))
             click.connect("released", reveal)
             lbl.add_controller(click)
             lbl.set_tooltip_text(_("Spoiler: click to reveal"))

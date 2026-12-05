@@ -31,11 +31,16 @@ ENC_TITLES = {"pq": "Encrypted with PQ (PQXDH + SPQR)", "omemo": "Encrypted with
 
 
 def selected_text(widget: Gtk.Widget) -> str:
-    """Text the user selected in a message's labels, for Copy in the message menu."""
+    """Text the user selected in a message's labels or code views, for Copy in the message menu."""
     if isinstance(widget, Gtk.Label) and widget.get_selectable():
         ok, start, end = widget.get_selection_bounds()
         if ok and end > start:
             return widget.get_text()[start:end]
+    if isinstance(widget, Gtk.TextView):
+        buf = widget.get_buffer()
+        ok, start, end = buf.get_selection_bounds()
+        if ok:
+            return buf.get_text(start, end, False)
     child = widget.get_first_child()
     parts = []
     while child is not None:
@@ -47,6 +52,11 @@ def selected_text(widget: Gtk.Widget) -> str:
 
 
 KEEP_MESSAGES = 100     # of a chat no longer shown
+VIEW_WINDOW = 180       # keep GtkListView strictly below GTK4's 200-item cache cliff to prevent scroll oscillation
+VIEW_STEP = 100         # rows shifted when hitting the top/bottom wall of the 180-item window
+PREWARM_RADIUS = 200    # messages buffered/prewarmed above and below the active window
+PREWARM_BATCH = 16      # messages prewarmed per low-priority idle slice
+PREWARM_MAX_IMAGES = 24 # max image/video thumbnails decoded per prewarm pass (protects visible LRU)
 
 
 class ConversationView(Gtk.Box):
@@ -59,6 +69,11 @@ class ConversationView(Gtk.Box):
         self.settings = self.core.settings
         self.chat: ChatItem | None = None
         self.ml = None
+        self._view_store: Gio.ListStore | None = None
+        self._view_offset = 0
+        self._prewarm_idle = 0
+        self._prewarm_indices: list[int] = []
+        self._prewarm_images = 0
         self._resizing = False      # set_narrow() is moving the members panel, not the user
         self.first_unread_id = 0
         self.highlight_id = 0
@@ -258,9 +273,12 @@ class ConversationView(Gtk.Box):
         self.vadj.connect("value-changed", self._on_scrolled)
         self.vadj.connect("notify::upper", self._on_upper)
         self.vadj.connect("notify::page-size", self._on_upper)
-        scroll_ctrl = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll_ctrl = Gtk.EventControllerScroll.new(
+            Gtk.EventControllerScrollFlags.VERTICAL | Gtk.EventControllerScrollFlags.KINETIC
+        )
         scroll_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         scroll_ctrl.connect("scroll", self._on_user_wheel)
+        scroll_ctrl.connect("decelerate", lambda _c, _vx, vy: vy < 0 and self._mark_user_scroll())
         self.scroller.add_controller(scroll_ctrl)
         touch_drag = Gtk.GestureDrag()
         touch_drag.set_touch_only(True)
@@ -353,6 +371,7 @@ class ConversationView(Gtk.Box):
         group = Gio.SimpleActionGroup()
         for name, cb in (("reply", lambda m: self.start_reply(m)),
                          ("copy", lambda m: widgets.copy_text(self, self._menu_selection or m.body)),
+                         ("copy-message", lambda m: widgets.copy_text(self, m.body)),
                          ("quote", lambda m: self.composer.quote(m)),
                          ("edit", lambda m: self.composer.start_edit(m)),
                          ("delete-me", self._delete_for_me),
@@ -426,11 +445,14 @@ class ConversationView(Gtk.Box):
         self._cancel_hover_timer()
         self._hover_hide_timer = GLib.timeout_add(30, self._check_hover_hide)
 
+    def _hover_picker_open(self) -> bool:
+        return getattr(self, "_hover_react_btn", None) is not None and self._hover_react_btn.get_active()
+
     def _check_hover_hide(self) -> bool:
         self._hover_hide_timer = 0
         if self._row_hovered or self._pill_hovered:
             return False
-        if self._hover_react_btn is not None and self._hover_react_btn.get_active():
+        if self._hover_picker_open():
             return False
         self._hide_hover_bar()
         return False
@@ -473,6 +495,10 @@ class ConversationView(Gtk.Box):
                 self._row_hovered = False
                 self._schedule_hover_hide()
             return
+        # Keep the quick reaction bar locked to the active message while its emoji picker is open
+        # so moving the pointer across the gap into the popover cannot jump it to another row.
+        if self._hover_picker_open() and self._hover_row is not None and self._hover_row is not row:
+            return
         msg = row.msg
         if msg is None or msg.retracted or msg.kind == "status":
             self._hide_hover_bar()
@@ -499,6 +525,8 @@ class ConversationView(Gtk.Box):
         self._detach()
         old_ml = self.ml
         self.ml = None
+        self._view_store = None
+        self._view_offset = 0
         if chat is None:
             self.list.set_model(None)
         self.rows.clear()
@@ -596,7 +624,9 @@ class ConversationView(Gtk.Box):
             # connect before set_model: the list view's own items-changed handler binds the row, and it must find
             # the new id in _animate_ids already
             self._chat_handlers.append((store, store.connect("items-changed", self._on_items_changed)))
-            model = Gtk.NoSelection.new(store)
+            self._view_store = Gio.ListStore(item_type=MessageItem)
+            self._reset_view_window(at_end=(unread_idx < 0), center=unread_idx if unread_idx >= 0 else None)
+            model = Gtk.NoSelection.new(self._view_store)
             self._chat_handlers.append((ml, ml.connect("notify::loading", lambda *_: self.loading_spinner.set_visible(
                 ml.loading))))
             self._update_empty(immediate=True)
@@ -607,7 +637,7 @@ class ConversationView(Gtk.Box):
                 GLib.idle_add(self._trim_old_ml, prev_ml)
             if unread_idx >= 0:
                 self._stick = False
-                self.list.scroll_to(unread_idx, Gtk.ListScrollFlags.NONE, None)
+                self.list.scroll_to(unread_idx - self._view_offset, Gtk.ListScrollFlags.NONE, None)
             else:
                 self._stick = True
                 self.scroll_to_bottom(force=True)
@@ -638,6 +668,7 @@ class ConversationView(Gtk.Box):
         if getattr(self, "_load_older_timer", 0):
             GLib.source_remove(self._load_older_timer)
             self._load_older_timer = 0
+        self._cancel_prewarm()
         if getattr(self, "_highlight_timer", 0):
             GLib.source_remove(self._highlight_timer)
             self._highlight_timer = 0
@@ -667,7 +698,8 @@ class ConversationView(Gtk.Box):
         msg: MessageItem = item.get_item()
         pos = item.get_position()
         if self.ml is not None and pos != Gtk.INVALID_LIST_POSITION:
-            prev = self.ml.store.get_item(pos - 1) if pos > 0 else None
+            abs_pos = self._view_offset + pos if self._view_store is not None else pos
+            prev = self.ml.store.get_item(abs_pos - 1) if abs_pos > 0 else None
         else:
             prev = self.previous(msg)
         row.bind(msg, prev)
@@ -684,6 +716,187 @@ class ConversationView(Gtk.Box):
             del self.rows[row.msg.id]
         row.unbind()
 
+    # ------------------------------------------------------------------ view window & prewarm
+    def _cancel_prewarm(self) -> None:
+        if getattr(self, "_prewarm_idle", 0):
+            GLib.source_remove(self._prewarm_idle)
+            self._prewarm_idle = 0
+        self._prewarm_indices = []
+        self._prewarm_images = 0
+
+    def _schedule_prewarm(self, *, prefetch: bool = True) -> None:
+        self._cancel_prewarm()
+        if self.ml is None or self._view_store is None or self.chat is None:
+            return
+        n = self.ml.store.get_n_items()
+        start = self._view_offset
+        end = start + self._view_store.get_n_items()
+        # Interleave outward from the active window edges so imminent rows warm first.
+        indices: list[int] = []
+        for d in range(1, PREWARM_RADIUS + 1):
+            if start - d >= 0:
+                indices.append(start - d)
+            if end - 1 + d < n:
+                indices.append(end - 1 + d)
+        if indices:
+            self._prewarm_indices = indices
+            self._prewarm_images = 0
+            self._prewarm_idle = GLib.idle_add(self._run_prewarm_batch, priority=GLib.PRIORITY_LOW)
+        if prefetch and not self._stick and start < PREWARM_RADIUS and self.ml.has_older and not self._loading_older:
+            widgets.run(self, self._load_older())
+
+    def _run_prewarm_batch(self) -> bool:
+        if self.ml is None or self.chat is None or not self._prewarm_indices:
+            self._prewarm_idle = 0
+            return False
+        store = self.ml.store
+        n = store.get_n_items()
+        large_emoji = bool(self.settings["appearance.large_emoji"])
+        others_md = bool(self.settings["chats.markdown_others"])
+        nicks = None
+        batch = self._prewarm_indices[:PREWARM_BATCH]
+        del self._prewarm_indices[:PREWARM_BATCH]
+        for i in batch:
+            if i < 0 or i >= n:
+                continue
+            m = store.get_item(i)
+            if m is None or m.retracted or m.kind in ("status", "call") or m.extra.get("decrypt_error"):
+                continue
+            body = m.body
+            if body and len(body) <= 4000 and body.strip() and not (large_emoji and emoji_only(body)):
+                if m.kind == "me":
+                    body = "%s %s" % (self.display_name(m), body[4:])
+                if "@" in body and nicks is None:
+                    nicks = self.mention_names()
+                render.parsed(m.id, body, m.is_markdown, nicks if "@" in body else (), others_md)
+            if m.attachments and self._prewarm_images < PREWARM_MAX_IMAGES:
+                for att in m.attachments:
+                    if self._prewarm_images >= PREWARM_MAX_IMAGES:
+                        break
+                    thumb = att.thumbnail if att.thumbnail and os.path.exists(att.thumbnail) else ""
+                    if att.is_image:
+                        img_path = thumb or (att.local_path if att.local_path and os.path.exists(att.local_path) else "")
+                    elif thumb:
+                        img_path = thumb
+                    else:
+                        img_path = ""
+                    if img_path and widgets.cached_texture(img_path, widgets.IMAGE_PIXELS) is None:
+                        self._prewarm_images += 1
+                        widgets.texture_async(img_path, widgets.IMAGE_PIXELS, lambda _t: None)
+        if self._prewarm_indices:
+            return True
+        self._prewarm_idle = 0
+        return False
+
+    def _at_tail(self) -> bool:
+        if self.ml is None or self._view_store is None:
+            return True
+        return self._view_offset + self._view_store.get_n_items() >= self.ml.store.get_n_items()
+
+    def _reset_view_window(self, *, at_end: bool = False, center: int | None = None) -> None:
+        if self.ml is None or self._view_store is None:
+            return
+        store = self.ml.store
+        n = store.get_n_items()
+        if n <= VIEW_WINDOW:
+            start, end = 0, n
+        elif at_end or center is None:
+            end = n
+            start = n - VIEW_WINDOW
+        else:
+            start = max(0, min(n - VIEW_WINDOW, center - VIEW_WINDOW // 2))
+            end = start + VIEW_WINDOW
+        self._view_offset = start
+        items = [store.get_item(i) for i in range(start, end)]
+        self._view_store.splice(0, self._view_store.get_n_items(), items)
+        self._schedule_prewarm(prefetch=False)
+
+    def _cancel_kinetic(self) -> None:
+        if hasattr(self, "scroller") and self.scroller.get_kinetic_scrolling():
+            self.scroller.set_kinetic_scrolling(False)
+            self.scroller.set_kinetic_scrolling(True)
+
+    def _shift_window_up(self) -> bool:
+        if self.ml is None or self._view_store is None or self._view_offset <= 0:
+            return False
+        self._cancel_kinetic()
+        store = self.ml.store
+        take = min(VIEW_STEP, self._view_offset)
+        new_offset = self._view_offset - take
+        cur_len = self._view_store.get_n_items()
+        drop = max(0, cur_len + take - VIEW_WINDOW)
+        if drop:
+            self._view_store.splice(cur_len - drop, drop, [])
+        self._view_offset = new_offset
+        items = [store.get_item(i) for i in range(new_offset, new_offset + take)]
+        self._view_store.splice(0, 0, items)
+        self._schedule_prewarm()
+        return True
+
+    def _shift_window_down(self) -> bool:
+        if self.ml is None or self._view_store is None:
+            return False
+        store = self.ml.store
+        n = store.get_n_items()
+        cur_len = self._view_store.get_n_items()
+        cur_end = self._view_offset + cur_len
+        take = min(VIEW_STEP, n - cur_end)
+        if take <= 0:
+            return False
+        self._cancel_kinetic()
+        drop = max(0, cur_len + take - VIEW_WINDOW)
+        if drop:
+            self._view_offset += drop
+            self._view_store.splice(0, drop, [])
+        items = [store.get_item(i) for i in range(cur_end, cur_end + take)]
+        self._view_store.splice(self._view_store.get_n_items(), 0, items)
+        self._schedule_prewarm(prefetch=False)
+        return True
+
+    def _sync_view_window(self, store, pos: int, removed: int, added: int) -> None:
+        vs = self._view_store
+        if vs is None:
+            return
+        old_len = vs.get_n_items()
+        n = store.get_n_items()
+        # Case 1: older history prepended at index 0
+        if removed == 0 and added > 0 and pos == 0 and pos + added < n:
+            if self._view_offset == 0:
+                take = min(added, VIEW_WINDOW)
+                new_offset = added - take
+                drop = max(0, old_len + take - VIEW_WINDOW)
+                if drop:
+                    vs.splice(old_len - drop, drop, [])
+                self._view_offset = new_offset
+                vs.splice(0, 0, [store.get_item(i) for i in range(new_offset, new_offset + take)])
+            else:
+                self._view_offset += added
+            return
+        # Case 2: new message(s) appended at the end
+        if removed == 0 and added > 0 and pos + added == n:
+            if self._view_offset + old_len == pos:
+                vs.splice(old_len, 0, [store.get_item(i) for i in range(pos, pos + added)])
+                extra = vs.get_n_items() - VIEW_WINDOW
+                if extra > 0:
+                    self._view_offset += extra
+                    vs.splice(0, extra, [])
+            return
+        # Case 3: strictly before or after the window
+        if pos + removed <= self._view_offset:
+            self._view_offset = max(0, self._view_offset + added - removed)
+            return
+        if pos >= self._view_offset + old_len:
+            return
+        # Case 4: single removal inside window
+        if removed == 1 and added == 0 and self._view_offset <= pos < self._view_offset + old_len:
+            vs.remove(pos - self._view_offset)
+            return
+        # Fallback: resync window around current offset
+        start = max(0, min(self._view_offset, max(0, n - VIEW_WINDOW)))
+        end = min(n, start + VIEW_WINDOW)
+        self._view_offset = start
+        vs.splice(0, vs.get_n_items(), [store.get_item(i) for i in range(start, end)])
+
     def _on_items_changed(self, store, pos: int, removed: int, added: int) -> None:
         if not hasattr(self, "rows"):
             return
@@ -692,6 +905,7 @@ class ConversationView(Gtk.Box):
         if nxt is not None and nxt.id in self.rows:
             self.rows[nxt.id]._changed()
         self._update_empty()
+        self._sync_view_window(store, pos, removed, added)
         if added and pos + added == store.get_n_items():
             newest = store.get_item(store.get_n_items() - 1)
             if (newest is not None and newest.outgoing) or self._at_bottom():
@@ -736,7 +950,7 @@ class ConversationView(Gtk.Box):
 
     # ------------------------------------------------------------------ scrolling
     def _at_bottom(self) -> bool:
-        return self.vadj.get_value() + self.vadj.get_page_size() >= self.vadj.get_upper() - 40
+        return self._at_tail() and self.vadj.get_value() + self.vadj.get_page_size() >= self.vadj.get_upper() - 40
 
     def _layout_changing(self) -> None:
         """A message row is being rebuilt.  Clearing and refilling it changes its measured height, and the list
@@ -786,11 +1000,14 @@ class ConversationView(Gtk.Box):
                 GLib.source_remove(self._unstick_source)
                 self._unstick_source = 0
         elif now <= self._user_scroll_until and not self._programmatic_scroll and value < previous - 1:
+            was_stuck = self._stick
             self._stick = False
             self._animate_ids.clear()
             if self._unstick_source:
                 GLib.source_remove(self._unstick_source)
                 self._unstick_source = 0
+            if was_stuck:
+                self._schedule_prewarm()
         elif self._stick and (now <= self._layout_until or now <= self._auto_until or upper_changed):
             if self._unstick_source:
                 GLib.source_remove(self._unstick_source)
@@ -807,9 +1024,14 @@ class ConversationView(Gtk.Box):
             if self._mark_read_key != key:
                 self._mark_read_key = key
                 self.core.set_active_chat(self.chat)
-        if adj.get_value() < min(160.0, adj.get_page_size() * 0.2) and self.ml is not None and self.ml.has_older and \
-                not self._loading_older:
-            widgets.run(self, self._load_older())
+        # Only shift the 180-item window when the user reaches the top/bottom wall so normal
+        # scrolling stays uninterrupted with native kinetic momentum.
+        if value <= 2.0 and self.ml is not None:
+            if not self._shift_window_up() and self.ml.has_older and not self._loading_older:
+                self._cancel_kinetic()
+                widgets.run(self, self._load_older())
+        elif not self._at_tail() and upper > page_size and value + page_size >= upper - 2.0:
+            self._shift_window_down()
 
     def _set_jump(self, visible: bool) -> None:
         if visible != self._jump_visible:
@@ -903,10 +1125,13 @@ class ConversationView(Gtk.Box):
     def _scroll_list_to_bottom_if_needed(self) -> None:
         if self.ml is None:
             return
-        n = self.ml.store.get_n_items()
+        if not self._at_tail():
+            self._reset_view_window(at_end=True)
+        store = self._view_store if self._view_store is not None else self.ml.store
+        n = store.get_n_items()
         if not n:
             return
-        newest = self.ml.store.get_item(n - 1)
+        newest = store.get_item(n - 1)
         if newest is not None and (self.vadj.get_upper() <= 0 or newest.id not in self.rows or not self._at_bottom()):
             self.list.scroll_to(n - 1, Gtk.ListScrollFlags.NONE, None)
 
@@ -918,6 +1143,8 @@ class ConversationView(Gtk.Box):
         self._stick = True
         self._set_new_msg_pill(0)
         self._auto_until = GLib.get_monotonic_time() + 600_000     # covers 240ms animation + measurement settle
+        if not self._at_tail():
+            self._reset_view_window(at_end=True)
         target = max(0.0, self.vadj.get_upper() - self.vadj.get_page_size())
         # Set vadj BEFORE list.scroll_to: in GTK 4, vadj.set_value() fires adjustment_value_changed_cb which
         # cancels a pending GtkListBase scroll_to anchor if called afterward.
@@ -947,6 +1174,10 @@ class ConversationView(Gtk.Box):
     def _scroll_to_index(self, idx: int, focus: bool = True) -> bool:
         if idx >= 0 and hasattr(self, "list"):
             self._stick = False
+            if self._view_store is not None:
+                if not (self._view_offset <= idx < self._view_offset + self._view_store.get_n_items()):
+                    self._reset_view_window(center=idx)
+                idx -= self._view_offset
             self.list.scroll_to(idx, Gtk.ListScrollFlags.FOCUS if focus else Gtk.ListScrollFlags.NONE, None)
         return False
 
@@ -955,9 +1186,10 @@ class ConversationView(Gtk.Box):
             return
         self._loading_older = True
         was_stuck = self._stick
+        loaded = 0
+        chat = self.chat
         try:
-            chat = self.chat
-            await self.core.chats.load_older(chat)
+            loaded = await self.core.chats.load_older(chat) or 0
             if hasattr(self, "stack") and chat is self.chat:
                 self._update_empty()
                 if was_stuck and self._stick:
@@ -965,6 +1197,9 @@ class ConversationView(Gtk.Box):
         finally:
             if hasattr(self, "_loading_older"):
                 self._loading_older = False
+        if hasattr(self, "stack") and chat is self.chat and not self._stick:
+            # Warm the newly loaded rows and keep filling until PREWARM_RADIUS rows are buffered above.
+            self._schedule_prewarm(prefetch=bool(loaded))
 
     # ================================================================== header, banner, menu
     HEADER_PROPS = {"name", "show", "typing", "subject", "member-count", "avatar", "encryption-state",
@@ -1383,7 +1618,11 @@ class ConversationView(Gtk.Box):
         if not m.retracted:
             sec.append(_("Reply"), "msg.reply")
             if m.body:
-                sec.append(_("Copy selection") if self._menu_selection else _("Copy text"), "msg.copy")
+                if self._menu_selection:
+                    sec.append(_("Copy selection"), "msg.copy")
+                    sec.append(_("Copy message"), "msg.copy-message")
+                else:
+                    sec.append(_("Copy text"), "msg.copy")
                 sec.append(_("Quote"), "msg.quote")
             sec.append(_("Forward…"), "msg.forward")
             if self.chat.type == "groupchat" and m.stanza_id:

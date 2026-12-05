@@ -77,6 +77,15 @@
     <keyword>Messenger</keyword>
   </keywords>
   <releases>
+    <release version="1.1.3" date="2026-12-04">
+      <description>
+        <ul>
+          <li>Eliminate GTK 4 scroll oscillation in long chats with a 180-item sliding window, wall momentum cancellation, ±200 background prewarming, and in-place MessageRow widget recycling</li>
+          <li>Unify the message right-click menu across all text/code areas, add "Copy message" below "Copy selection", and merge non-code Markdown blocks for continuous text selection</li>
+          <li>Lock the quick reaction bar to its message while the emoji picker popover is open</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.2" date="2026-12-04">
       <description>
         <ul>
