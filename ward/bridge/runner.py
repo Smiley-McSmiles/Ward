@@ -4,17 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
-from .. import aio, util
+from .. import aio, paths, util
 from ..api.server import _serialize_attachment
-from .adapters import build_prompt, chat_workdir, derive_session_id, run_harness
+from . import cards as card_store
+from .adapters import build_prompt, chat_workdir, delete_session, derive_session_id, run_harness
 from .commands import is_admin_command, parse_command
 from .config import BridgeConfig, resolve_model_alias, thinking_modes_for
+from .menu import render_help
 
 log = logging.getLogger("ward.bridge")
+
+
+def _warning(text: str) -> str:
+    return "\n\n" + text if text else ""
 
 
 def _pre_quantum_label(proto: str) -> str:
@@ -29,8 +37,11 @@ def _pre_quantum_label(proto: str) -> str:
 class ChatState:
     harness: str
     model: str = ""
+    card: card_store.Card | None = None
+    provider: str = ""
     thinking: str = ""
     nonce: int = 0
+    is_admin: bool = True
     pending_texts: list[str] = field(default_factory=list)
     pending_atts: list[dict[str, Any]] = field(default_factory=list)
     debounce_task: asyncio.Task | None = None
@@ -52,11 +63,18 @@ class PendingApproval:
 class BridgeRunner:
     """Routes incoming XMPP messages, invites, and tool-clearance requests."""
 
-    def __init__(self, core, config: BridgeConfig, sock_path: str):
+    def __init__(self, core, config: BridgeConfig, sock_path: str, state_path: str | None = None):
         self.core = core
         self.config = config
         self.sock_path = sock_path
+        if state_path is not None:
+            self.state_path = state_path
+        elif sock_path and os.path.basename(os.path.dirname(sock_path)) == "state":
+            self.state_path = os.path.join(os.path.dirname(sock_path), "bridge_state.json")
+        else:
+            self.state_path = ""
         self.states: dict[int, ChatState] = {}
+        self._load_states()
         self.pending_approvals: list[PendingApproval] = []
         self._notified_keys: set[tuple[str, int, str]] = set()
         self._preq_notified: set[tuple[int, str]] = set()
@@ -104,13 +122,95 @@ class BridgeRunner:
             for p in self.pending_approvals if p.kind == "muc_invite"
         ]
 
+    def _cards_root(self) -> str:
+        root = self.config.cards_dir or os.path.join(paths.config_dir(), "models")
+        return os.path.abspath(os.path.expanduser(root))
+
+    def _default_card(self, is_admin: bool) -> card_store.Card | None:
+        return card_store.default_card(self._cards_root(), "admin" if is_admin else "guest")
+
+    @staticmethod
+    def _apply_card(st: ChatState) -> str:
+        """Write the card's Ollama settings into opencode's config.  Returns a warning for the chat, or ''."""
+        if st.card is None or st.harness != "opencode":
+            return ""
+        try:
+            card_store.write_opencode_config(st.card)
+        except (OSError, ValueError) as exc:
+            log.warning("could not apply card %s: %s", st.card.id, exc)
+            return "I couldn't apply the card's settings to opencode: %s" % exc
+        return ""
+
+    def _load_states(self) -> None:
+        if not self.state_path or not os.path.isfile(self.state_path):
+            return
+        try:
+            with open(self.state_path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError) as exc:
+            log.warning("could not read %s: %s", self.state_path, exc)
+            return
+        if not isinstance(raw, dict):
+            return
+        root = self._cards_root()
+        for k, entry in raw.items():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                cid = int(k)
+            except (TypeError, ValueError):
+                continue
+            harness = str(entry.get("harness") or self.config.default_harness)
+            if harness not in self.config.harnesses:
+                harness = self.config.default_harness
+            is_admin = bool(entry.get("is_admin", False))
+            role = "admin" if is_admin else "guest"
+            card_id = str(entry.get("card_id") or "")
+            card = card_store.find_card(card_store.cards_for_role(root, role), card_id) if card_id else None
+            model = str(entry.get("model") or (card.model if card else ""))
+            provider = str(entry.get("provider") or "")
+            thinking = str(entry.get("thinking") or "")
+            nonce = max(0, int(entry.get("nonce") or 0))
+            st = ChatState(harness=harness, model=model, card=card, provider=provider,
+                           thinking=thinking, nonce=nonce, is_admin=is_admin)
+            self._apply_card(st)
+            self.states[cid] = st
+
+    def _save_states(self) -> None:
+        if not self.state_path:
+            return
+        data: dict[str, Any] = {}
+        for cid, st in self.states.items():
+            data[str(cid)] = {
+                "harness": st.harness,
+                "model": st.model,
+                "card_id": st.card.id if st.card is not None else "",
+                "provider": st.provider,
+                "thinking": st.thinking,
+                "nonce": st.nonce,
+                "is_admin": st.is_admin,
+            }
+        try:
+            os.makedirs(os.path.dirname(self.state_path), mode=0o700, exist_ok=True)
+            tmp = self.state_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.state_path)
+        except OSError as exc:
+            log.warning("could not save %s: %s", self.state_path, exc)
+
     def _state_for(self, chat_id: int, is_admin: bool) -> ChatState:
         st = self.states.get(chat_id)
         if st is None:
+            card = self._default_card(is_admin)
             st = ChatState(
                 harness=self.config.default_harness if is_admin else self.config.guest_harness,
-                model=self.config.default_model if is_admin else self.config.guest_model,
+                model=card.model if card else (self.config.default_model if is_admin else self.config.guest_model),
+                card=card,
+                is_admin=is_admin,
             )
+            self._apply_card(st)
             self.states[chat_id] = st
         return st
 
@@ -164,11 +264,11 @@ class BridgeRunner:
                 self._preq_notified.add((0, bare))
                 await self._notify_admin(
                     "Pending contact request from %s (Warning: using pre-quantum %s encryption instead of PQ). "
-                    "Reply !accept or !deny." % (req.jid, label)
+                    "Reply `approve` or `deny`." % (req.jid, label)
                 )
             else:
                 await self._notify_admin(
-                    "Pending contact request from %s. Reply !accept or !deny." % req.jid
+                    "Pending contact request from %s. Reply `approve` or `deny`." % req.jid
                 )
 
     def _on_muc_invite(self, _muc, account, info: dict) -> None:
@@ -188,7 +288,7 @@ class BridgeRunner:
             kind="muc_invite", target=room, account_id=account.id, from_jid=sender, password=password,
         ))
         aio.spawn(self._notify_admin(
-            "Pending room invite to %s from %s. Reply !accept or !deny." % (room, sender or "unknown")
+            "Pending room invite to %s from %s. Reply `approve` or `deny`." % (room, sender or "unknown")
         ))
 
     async def request_tool_clearance(self, requester_jid: str, tool_name: str, timeout: float = 120.0) -> bool:
@@ -203,7 +303,7 @@ class BridgeRunner:
         self.pending_approvals.append(item)
         who = util.bare(requester_jid) or "guest"
         await self._notify_admin(
-            "Guest %s is requesting clearance to use tool `%s`. Reply !accept or !deny." % (who, tool_name)
+            "Guest %s is requesting clearance to use tool `%s`. Reply `approve` or `deny`." % (who, tool_name)
         )
         try:
             return bool(await asyncio.wait_for(fut, timeout=timeout))
@@ -259,7 +359,7 @@ class BridgeRunner:
     async def _handle_inbound(self, chat, msg, sender: str, is_admin: bool | None = None) -> None:
         if is_admin is None:
             is_admin = self.config.is_admin(sender)
-        cmd = parse_command(msg.body or "")
+        cmd = parse_command(msg.body or "", bare=getattr(chat, "type", "") != "groupchat")
         if cmd is not None:
             if is_admin_command(cmd[0]) and not is_admin:
                 await self.core.messaging.send_text(chat, "Permission denied: admin only.")
@@ -288,42 +388,175 @@ class BridgeRunner:
 
         st.debounce_task = aio.spawn(flush())
 
+    def _stop_turn(self, st: ChatState) -> bool:
+        stopped = False
+        if st.run_task and not st.run_task.done():
+            st.run_task.cancel()
+            stopped = True
+        if st.proc is not None and st.proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                st.proc.kill()
+            stopped = True
+        return stopped
+
+    @staticmethod
+    def _current_line(st: ChatState) -> str:
+        model = "`%s`" % st.model if st.model else "the harness default"
+        if st.card is not None:
+            return "card **%s** (`%s`) on %s" % (st.card.name, st.card.id, model)
+        return "model %s" % model
+
+    @staticmethod
+    def _model_label(st: ChatState) -> str:
+        if st.card is not None:
+            return "Card: `%s` | Model: `%s`" % (st.card.id, st.model)
+        return "Model: `%s`" % (st.model or "default")
+
+    def _model_reply(self, st: ChatState, arg: str, is_admin: bool) -> str:
+        role = "admin" if is_admin else "guest"
+        root = self._cards_root()
+        arg = arg.strip()
+        if not arg:
+            return "This chat uses %s. Pick a card with `model <card-id>`." % self._current_line(st)
+        if arg.lower() in ("default", "reset", "off"):
+            card = card_store.default_card(root, role)
+            if card is None:
+                st.card = None
+                st.model = self.config.default_model if is_admin else self.config.guest_model
+                return ("No default card in `%s` or `%s`, so this chat now uses %s."
+                        % (os.path.join(root, role), root, "`%s`" % st.model if st.model else "the harness default"))
+            st.card, st.model = card, card.model
+            warn = self._apply_card(st)
+            return "Reset to the default card **%s** (`%s`).%s" % (card.name, card.id, _warning(warn))
+        found = card_store.find_card(card_store.cards_for_role(root, role), arg)
+        if found is not None:
+            st.card, st.model = found, found.model
+            warn = self._apply_card(st)
+            return "Model switched to card **%s** (`%s`) for this chat. Its persona applies on the next turn.%s" % (
+                found.name, found.id, _warning(warn))
+        if is_admin:
+            model = resolve_model_alias(self.config, arg)
+            if model != arg or "/" in arg:
+                st.card, st.model = None, model
+                st.provider = model.split("/", 1)[0].lower() if "/" in model else st.provider
+                return "Switched model to `%s`. No card is active, so no persona applies." % model
+            if st.provider:
+                st.card, st.model = None, "%s/%s" % (st.provider, arg)
+                return "Switched model to `%s`. No card is active, so no persona applies." % st.model
+        return "No card or allowed model matches `%s`. Send `help` to list the cards." % arg
+
+    def _available_providers(self, is_admin: bool) -> list[str]:
+        provs: set[str] = {"opencode", "openrouter", "venice", "ollama"}
+        role = "admin" if is_admin else "guest"
+        for card in card_store.cards_for_role(self._cards_root(), role):
+            if "/" in card.model:
+                provs.add(card.model.split("/", 1)[0].strip().lower())
+        for m in [self.config.default_model, self.config.guest_model, *self.config.aliases.values()]:
+            if m and "/" in m:
+                provs.add(m.split("/", 1)[0].strip().lower())
+        cfg_path = card_store.opencode_config_path()
+        if os.path.isfile(cfg_path):
+            try:
+                with open(cfg_path, encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, dict) and isinstance(raw.get("providers"), dict):
+                    provs.update(str(k).strip().lower() for k in raw["providers"] if str(k).strip())
+            except (OSError, ValueError):
+                pass
+        return sorted(provs)
+
+    @staticmethod
+    def _active_provider(st: ChatState) -> str:
+        if st.provider:
+            return st.provider
+        if st.model and "/" in st.model:
+            return st.model.split("/", 1)[0].strip().lower()
+        return "default"
+
+    def _provider_reply(self, st: ChatState, arg: str, is_admin: bool) -> str:
+        provs = self._available_providers(is_admin)
+        avail = ", ".join("`%s`" % p for p in provs)
+        sub = arg.strip().lower()
+        if not sub or sub == "list":
+            return "Active provider: `%s`\nAvailable providers: %s" % (self._active_provider(st), avail)
+        if sub in ("default", "reset", "off"):
+            st.provider = ""
+            card = self._default_card(is_admin)
+            if card is not None:
+                st.card, st.model = card, card.model
+                warn = self._apply_card(st)
+                return "Reset provider to default (`%s`, card **%s**).%s" % (
+                    self._active_provider(st), card.name, _warning(warn))
+            st.card = None
+            st.model = self.config.default_model if is_admin else self.config.guest_model
+            return "Reset provider to default (`%s`)." % self._active_provider(st)
+        st.provider = sub
+        prefix = sub + "/"
+        if st.model and st.model.lower().startswith(prefix):
+            return "Active provider set to `%s` (keeping `%s`)." % (sub, st.model)
+        role = "admin" if is_admin else "guest"
+        root = self._cards_root()
+        dcard = card_store.default_card(root, role)
+        if dcard is not None and dcard.model.lower().startswith(prefix):
+            st.card, st.model = dcard, dcard.model
+            warn = self._apply_card(st)
+            return "Switched provider to `%s` (card **%s**, `%s`).%s" % (sub, dcard.name, st.model, _warning(warn))
+        base_default = self.config.default_model if is_admin else self.config.guest_model
+        if base_default and base_default.lower().startswith(prefix):
+            st.card, st.model = None, base_default
+            return "Switched provider to `%s` (`%s`)." % (sub, st.model)
+        for card in card_store.cards_for_role(root, role):
+            if card.model.lower().startswith(prefix):
+                st.card, st.model = card, card.model
+                warn = self._apply_card(st)
+                return "Switched provider to `%s` (card **%s**, `%s`).%s" % (
+                    sub, card.name, st.model, _warning(warn))
+        st.card, st.model = None, ""
+        return "Switched provider to `%s`. Pick a model with `model <name>`." % sub
+
+    def _pending_line(self) -> str:
+        if not self.pending_approvals:
+            return "Nothing is waiting for a decision."
+        lines = ["Waiting for a decision:"]
+        for p in self.pending_approvals:
+            if p.kind == "tool":
+                lines.append("- tool `%s` for %s" % (p.target, util.bare(p.from_jid) or "a guest"))
+            elif p.kind == "muc_invite":
+                lines.append("- room `%s` from %s" % (p.target, p.from_jid or "unknown"))
+            else:
+                lines.append("- contact `%s`" % p.target)
+        lines.append("Reply `approve [target]` or `deny [target]`.")
+        return "\n".join(lines)
+
     async def _run_command(self, chat, cmd: str, arg: str, is_admin: bool = True) -> None:
         st = self._state_for(chat.id, is_admin)
         if cmd == "help":
-            if is_admin:
-                harnesses = ", ".join(sorted(self.config.harnesses))
-                reply = (
-                    "Ward bridge commands (admin):\n"
-                    "!help — show this message\n"
-                    "!status — show harness (%s), model (%s), thinking (%s)\n"
-                    "!harness <name> — switch harness (%s)\n"
-                    "!model <alias|id> — switch model (e.g. hydrogen, or default)\n"
-                    "!thinking [mode] — list or set thinking mode\n"
-                    "!invite <jid> [room] — send a contact or room invite\n"
-                    "!accept [target] / !deny [target] — approve or deny pending requests\n"
-                    "!new — start a fresh session\n"
-                    "!stop — stop the active turn"
-                ) % (st.harness, st.model or "default", st.thinking or "default", harnesses)
-            else:
-                reply = "Available commands: !help, !status, !new"
+            root = self._cards_root()
+            role = "admin" if is_admin else "guest"
+            reply = render_help(
+                is_admin=is_admin,
+                current=self._current_line(st),
+                cards=card_store.cards_for_role(root, role),
+                default=card_store.default_card(root, role),
+                folder=os.path.join(root, role),
+                harnesses=sorted(self.config.harnesses),
+            )
         elif cmd == "harness":
-            if not arg:
-                reply = "Active harness: %s (available: %s)" % (st.harness, ", ".join(sorted(self.config.harnesses)))
+            avail = ", ".join("`%s`" % h for h in sorted(self.config.harnesses))
+            if not arg or arg.strip().lower() == "list":
+                reply = "Active harness: `%s`\nAvailable harnesses: %s" % (st.harness, avail)
             elif arg not in self.config.harnesses:
-                reply = "Unknown harness `%s`. Available: %s" % (arg, ", ".join(sorted(self.config.harnesses)))
+                reply = "Unknown harness `%s`. Available: %s" % (arg, avail)
             else:
                 st.harness = arg
+                self._save_states()
                 reply = "Switched harness to `%s`." % arg
+        elif cmd == "provider":
+            reply = self._provider_reply(st, arg, is_admin)
+            self._save_states()
         elif cmd == "model":
-            if not arg:
-                reply = "Active model: %s" % (st.model or "default")
-            elif arg.lower() == "default":
-                st.model = self.config.default_model
-                reply = "Reset model to default (%s)." % (st.model or "harness default")
-            else:
-                st.model = resolve_model_alias(self.config, arg)
-                reply = "Switched model to `%s`." % st.model
+            reply = self._model_reply(st, arg, is_admin)
+            self._save_states()
         elif cmd == "thinking":
             cfg = self.config.harnesses.get(st.harness)
             modes = thinking_modes_for(cfg.kind if cfg else st.harness, st.model)
@@ -332,6 +565,7 @@ class BridgeRunner:
                     st.thinking or "default", st.model or st.harness, ", ".join(modes))
             elif arg.lower() in ("default", "reset"):
                 st.thinking = ""
+                self._save_states()
                 reply = "Reset thinking to default."
             else:
                 mode = "none" if arg.lower() == "off" else arg.lower()
@@ -339,6 +573,7 @@ class BridgeRunner:
                     reply = "Unsupported thinking mode `%s`. Available: %s" % (arg, ", ".join(modes))
                 else:
                     st.thinking = mode
+                    self._save_states()
                     reply = "Set thinking to `%s`." % mode
         elif cmd == "invite":
             parts = arg.split()
@@ -362,27 +597,48 @@ class BridgeRunner:
                         await self.core.roster.add_contact(sess, target_jid)
                         await self.core.chats.get_or_create(chat.account_id, target_jid)
                         reply = "Sent contact invite to `%s`." % target_jid
+        elif cmd == "join":
+            room = arg.split()[0] if arg else ""
+            if "@" not in room:
+                reply = "Usage: `join <room@conference.host>`"
+            else:
+                await self.core.muc.join(chat.account_id, room)
+                reply = "Joining `%s`." % room
+        elif cmd == "pending":
+            reply = self._pending_line()
         elif cmd in ("accept", "deny"):
             reply = await self.resolve_pending_approval(cmd == "accept", arg)
-        elif cmd == "new":
-            st.nonce += 1
-            reply = "Started a fresh session for `%s`." % st.harness
+        elif cmd in ("new", "clear"):
+            self._stop_turn(st)
+            cfg = self.config.harnesses.get(st.harness)
+            kind = (cfg.kind or cfg.name) if cfg else st.harness
+            if cfg is not None and kind == "opencode":
+                acc = self.core.accounts.get(chat.account_id)
+                acc_jid = acc.jid if acc is not None else ""
+                sid = derive_session_id(acc_jid, chat.jid, st.harness, self.config.session_version, st.nonce)
+                workdir = chat_workdir(self.config.workdir, acc_jid, chat.jid, cfg.workspace)
+                res = await delete_session(cfg, sid, workdir=workdir)
+                msg_low = (res.stderr + " " + res.stdout).lower()
+                if res.returncode == 0 or "not found" in msg_low:
+                    st.nonce = 0
+                    reply = ("Cleared this chat. Deleted the OpenCode session; next message starts fresh."
+                             if cmd == "clear" else "Deleted the OpenCode session; next message starts fresh.")
+                else:
+                    st.nonce += 1
+                    reply = (("Cleared this chat. " if cmd == "clear" else "")
+                             + "Started a fresh session for `%s`." % st.harness)
+            else:
+                st.nonce += 1
+                reply = ("Cleared this chat. " if cmd == "clear" else "") + "Started a fresh session for `%s`." % st.harness
+            self._save_states()
         elif cmd == "stop":
-            stopped = False
-            if st.run_task and not st.run_task.done():
-                st.run_task.cancel()
-                stopped = True
-            if st.proc is not None and st.proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    st.proc.kill()
-                stopped = True
-            reply = "Stopped the running `%s` turn." % st.harness if stopped else "Nothing is running right now."
+            reply = "Stopped the running `%s` turn." % st.harness if self._stop_turn(st) else "Nothing is running right now."
         elif cmd == "status":
             running = bool(st.run_task and not st.run_task.done())
             pq = bool(getattr(self.core, "pq", None) and self.core.pq.available)
             omemo = bool(self.core.omemo and self.core.omemo.available)
-            reply = "Harness: `%s` | Model: `%s` | Thinking: `%s` | Running: %s | PQ: %s | OMEMO: %s" % (
-                st.harness, st.model or "default", st.thinking or "default",
+            reply = "Harness: `%s` | %s | Thinking: `%s` | Running: %s | PQ: %s | OMEMO: %s" % (
+                st.harness, self._model_label(st), st.thinking or "default",
                 "yes" if running else "no", "on" if pq else "off", "on" if omemo else "off")
         else:
             return
@@ -426,8 +682,12 @@ class BridgeRunner:
                 if not os.path.exists(dst):
                     shutil.copy2(lp, dst)
                 att["local_path"] = dst
+        card = st.card
         prompt = build_prompt(chat.id, sender_jid, body, atts, self.sock_path,
-                              role=role, thinking=st.thinking, workdir=workdir)
+                              role=role, thinking=st.thinking, workdir=workdir,
+                              card_name=card.name if card else "",
+                              persona=card_store.render_system(card, sender_jid) if card else "")
+        agent = self.config.admin_agent if is_admin else self.config.guest_agent
 
         async def typing_keepalive() -> None:
             while True:
@@ -446,7 +706,7 @@ class BridgeRunner:
                 res = await run_harness(
                     cfg, sid, prompt, chat.id, sender_jid, atts, self.sock_path,
                     model=st.model, thinking=st.thinking, role=role,
-                    workdir=workdir, on_proc=lambda p: setattr(st, "proc", p),
+                    workdir=workdir, on_proc=lambda p: setattr(st, "proc", p), agent=agent,
                 )
                 log.info("Bridge harness=%s finished rc=%d stdout=%dB stderr=%dB",
                          st.harness, res.returncode, len(res.stdout), len(res.stderr))

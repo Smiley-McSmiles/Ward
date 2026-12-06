@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 
-from ward.bridge.adapters import build_argv, derive_session_id
+from ward.bridge.adapters import _clean_output, build_argv, derive_session_id
 from ward.bridge.commands import is_admin_command, parse_command
 from ward.bridge.config import BridgeConfig, HarnessConfig, load_config, resolve_model_alias
 from ward.bridge.runner import BridgeRunner
@@ -65,12 +65,22 @@ class BridgeTests(unittest.TestCase):
         s1 = derive_session_id("bot@ex.org", "alice@ex.org/phone", "opencode")
         s2 = derive_session_id("bot@ex.org", "alice@ex.org/laptop", "opencode")
         self.assertEqual(s1, s2)
+        self.assertTrue(s1.startswith("ses_"))
+        self.assertEqual(len(s1), 30)
 
         argv = build_argv(HarnessConfig(name="opencode", kind="opencode"), s1, "hi", [],
                           model="openrouter/x", thinking="medium")
         self.assertIn("--auto", argv)
+        self.assertIn("--standalone", argv)
         self.assertIn("--variant", argv)
         self.assertIn("medium", argv)
+
+        argv_attach = build_argv(HarnessConfig(name="opencode", kind="opencode", attach_url="http://127.0.0.1:49374"),
+                                 s1, "hi", [])
+        self.assertNotIn("--standalone", argv_attach)
+        self.assertIn("--attach", argv_attach)
+
+        self.assertEqual(_clean_output("\x1b[31mError:\x1b[0m \x07bad\n"), "Error: bad")
 
         claude_argv = build_argv(HarnessConfig(name="claude", kind="claude"), s1, "hi", [], model="sonnet")
         self.assertEqual(claude_argv, ["claude", "-p", "--dangerously-skip-permissions",
@@ -166,7 +176,7 @@ class BridgeTests(unittest.TestCase):
             # Incoming contact request notifies admin (with pre-quantum warning when OMEMO 2), shorthand !accept approves it
             await runner._check_requests()
             self.assertIn("pre-quantum OMEMO 2", messaging.sent[-1][1])
-            self.assertIn("Reply !accept or !deny", messaging.sent[-1][1])
+            self.assertIn("Reply `approve` or `deny`", messaging.sent[-1][1])
             # Duplicate _on_pre_quantum_chat notification for the same peer is suppressed; new peer alerts admin
             runner._on_pre_quantum_chat(core, admin_chat, "new@ex.org", "omemo2")
             before_count = len(messaging.sent)

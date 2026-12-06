@@ -59,6 +59,9 @@ class BridgeConfig:
     session_version: str = "1"
     fallback_stdout: bool = True
     workdir: str = ""
+    cards_dir: str = ""             # model cards; empty means <config dir>/models
+    admin_agent: str = ""           # opencode --agent for owners (empty: opencode's default)
+    guest_agent: str = ""           # opencode --agent for everyone else, e.g. a read-only agent
     aliases: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_ALIASES))
     harnesses: dict[str, HarnessConfig] = field(default_factory=dict)
 
@@ -145,6 +148,9 @@ def load_config(path: str | None = None) -> BridgeConfig:
         session_version=str(pol.get("session_version", "1")),
         fallback_stdout=bool(pol.get("fallback_stdout", True)),
         workdir=str(pol.get("workdir", "")),
+        cards_dir=str(pol.get("cards_dir", "")),
+        admin_agent=str(pol.get("admin_agent", "")),
+        guest_agent=str(pol.get("guest_agent", "")),
         aliases=aliases,
         harnesses=harnesses,
     )

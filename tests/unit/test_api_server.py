@@ -62,7 +62,7 @@ class ApiServerTests(unittest.TestCase):
         acc = SimpleNamespace(id=1, jid="bot@example.org", enabled=True)
         core = SimpleNamespace(
             accounts=SimpleNamespace(list=lambda: [acc]),
-            sessions={1: SimpleNamespace(online=True, state="online")},
+            sessions={1: SimpleNamespace(online=True, account=SimpleNamespace(state="online"))},
             settings={"encryption.protocol": "pq"},
             pq=SimpleNamespace(available=True),
             omemo=SimpleNamespace(available=True),

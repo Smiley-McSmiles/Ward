@@ -136,7 +136,7 @@ class ApiHandler:
                     "jid": acc.jid,
                     "enabled": bool(acc.enabled),
                     "online": bool(sess and sess.online),
-                    "state": sess.state if sess else "offline",
+                    "state": sess.account.state if sess else "offline",
                 })
             pref_proto = "pq"
             settings = getattr(self.core, "settings", None)

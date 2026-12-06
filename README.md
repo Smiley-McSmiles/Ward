@@ -198,7 +198,11 @@ asked by gpg-agent, never by Ward.
 
 ## Headless Bot Bridge & MCP
 
-Ward can run without GTK as a headless XMPP daemon (`--headless`), expose a stdio MCP server (`--mcp`) and JSON Unix socket API (`--api`), and bridge incoming encrypted (OMEMO) or plain XMPP chats to local AI coding harnesses (`--bridge`).
+Ward can run without GTK as a headless XMPP daemon (`--headless`), expose a stdio MCP server (`--mcp`) and JSON Unix socket API (`--api`), and bridge incoming encrypted (PQ / OMEMO) or plain XMPP chats to local AI coding harnesses (`--bridge`).
+
+- Full setup & multi-harness guide: [`docs/BRIDGE.md`](docs/BRIDGE.md)
+- Agent skill instructions (MCP tool usage & guest privacy): [`docs/agent/SKILL.md`](docs/agent/SKILL.md)
+- Sample OpenCode agent permissions: [`examples/agents/`](examples/agents/)
 
 ### 1. Isolated system user & systemd service (recommended)
 
@@ -298,17 +302,54 @@ Replace `gemini-bot` with your `--profile` name and `gemini` with your service u
 
 ### 3. Chat commands
 
-Admins (listed in `--owner` / `bridge.toml`) can control the bridge directly in XMPP chat:
+Commands work in a direct chat when typed bare (`model ada`), and anywhere with a `!` prefix (`!model ada`). In a room
+only the `!` form counts, so ordinary conversation never triggers a command. A bare command must be the whole message,
+so `help me debug this` still goes to the model.
 
-| Command | Action |
-| --- | --- |
-| `!help` / `!status` | Show available commands or current harness, model, thinking mode and OMEMO state |
-| `!harness <name>` | Switch harness (`agy`, `opencode`, `claude`, `codex`, `openclaw`, `hermes`) |
-| `!model [alias\|id]` | Show or switch model (e.g. `hydrogen`, `neon`, `default`) |
-| `!thinking [mode]` | List available thinking modes or set one (e.g. `medium`, `high`, `none`) |
-| `!invite <jid> [room]` | Send a contact invite or group chat invite |
-| `!accept` / `!deny` | Approve or deny pending contact requests, room invites, or guest tool clearances |
-| `!new` / `!stop` | Start a fresh session or stop the active turn |
+| Command | Who | Action |
+| --- | --- | --- |
+| `help` | anyone | Markdown menu: the commands for your tier, the active card, and the cards you may pick |
+| `status` | anyone | Harness, card, model, thinking mode, whether a turn is running, PQ and OMEMO state |
+| `model <card-id>` | anyone | Switch this chat to a persona card. Guests see only the `guest/` folder |
+| `model default` | anyone | Load your tier's default card |
+| `model <provider/model>` or `model <alias>` | admin | Switch model without a card (no persona applies) |
+| `stop` | anyone | Stop the answer in flight |
+| `new` / `clear` | anyone | Start a fresh session (`clear` also stops a running turn) |
+| `thinking [mode]` | admin | List available thinking modes or set one (e.g. `medium`, `high`, `none`) |
+| `harness [name\|list]` | admin | List or switch harness (`agy`, `opencode`, `claude`, `codex`, `openclaw`, `hermes`) |
+| `provider [name\|list]` | admin | List or switch provider (`openrouter`, `venice`, `opencode`, `ollama`) |
+| `invite <jid> [room]` | admin | Send a contact invite or group chat invite |
+| `join <room>` | admin | Join a room |
+| `pending` | admin | List contact requests, room invites and tool clearances waiting for a decision |
+| `approve [target]` / `deny [target]` | admin | Approve or deny a pending item (`accept`/`decline` also work) |
+
+Persona cards live in `[bridge] cards_dir` (default `<config dir>/models`), laid out as `admin/`, `guest/` and a
+root `default.toml`. Each card is one TOML file:
+
+```toml
+id = "ada"
+name = "Ada (Story)"
+base_model_id = "venice/deepseek-v4-1-flash-1017-uncensored"
+
+[params]
+system = """
+You are Ada...
+"""
+```
+
+`default.toml` in a tier's folder is the card that tier's chats start with. The active card's `params.system` is
+sent with every turn as `[Active model card: <name>]`.
+
+For `ollama/...` cards, `params` can also set `think`, `num_ctx`, `temperature`, `top_p`, `top_k` and the other
+sampling options. When the card is selected, Ward writes them into opencode's `~/.config/opencode/opencode.json`
+(`providers.ollama.models.<model>`), since opencode reads them from there. That file must be plain JSON, not JSONC.
+Cloud cards carry only the persona.
+
+`examples/agents/` has Ward versions of the opencode agent prompts (`ward-admin.md`, `ward-guest.md`, `ward-ops.md`).
+They keep opencode's permissions and use Ward's MCP tools (`send_message`, `send_file`) instead of opencode-xmpp's
+`[[attach]]` and `[[react]]` markers. To convert opencode-xmpp's JSON cards, run
+`tools/cards_to_toml.py SRC_ROOT DST_ROOT`. `[bridge] admin_agent` and `guest_agent` pick the opencode
+`--agent` per tier, so guests can run a read-only agent.
 
 ## Running from the source
 

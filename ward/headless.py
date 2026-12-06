@@ -199,7 +199,9 @@ def install_systemd_service(profile: str = "", harness: str = "", model: str = "
         rw_paths = [
             abs_workdir,
             os.path.join(pw.pw_dir, ".local", "share"),
+            os.path.join(pw.pw_dir, ".local", "state"),
             os.path.join(pw.pw_dir, ".cache"),
+            os.path.join(pw.pw_dir, ".config", "opencode"),
             os.path.join(pw.pw_dir, ".gemini"),
         ]
         for p in rw_paths:

@@ -6,6 +6,7 @@ cannot be replayed into another conversation."""
 
 from __future__ import annotations
 
+import re
 import secrets
 import time
 from xml.etree import ElementTree as ET
@@ -14,6 +15,19 @@ from ..stanzas import format_stamp, parse_stamp
 
 NS = "urn:xmpp:sce:1"
 MAX_SKEW = 7 * 24 * 3600   # a timestamp further in the future than this is suspicious
+_INVALID_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def _sanitize_xml_tree(el: ET.Element) -> None:
+    if el.text:
+        el.text = _INVALID_XML_RE.sub("", el.text)
+    if el.tail:
+        el.tail = _INVALID_XML_RE.sub("", el.tail)
+    for k, v in list(el.attrib.items()):
+        if v:
+            el.attrib[k] = _INVALID_XML_RE.sub("", v)
+    for child in el:
+        _sanitize_xml_tree(child)
 
 
 class EnvelopeError(Exception):
@@ -24,6 +38,7 @@ def build(content: list[ET.Element], to_jid: str, from_jid: str, now: float | No
     env = ET.Element("{%s}envelope" % NS)
     c = ET.SubElement(env, "{%s}content" % NS)
     for el in content:
+        _sanitize_xml_tree(el)
         c.append(el)
     # 0..199 random characters, as recommended for OMEMO
     ET.SubElement(env, "{%s}rpad" % NS).text = secrets.token_urlsafe(150)[:secrets.randbelow(200)]

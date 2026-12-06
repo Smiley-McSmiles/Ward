@@ -17,8 +17,8 @@ You are connected to an XMPP account backed by **Ward** (with OMEMO encryption a
 4. **Stay responsive in loops:** In persistent agent sessions, call `wait_for_messages(timeout=60)` to wait for the next incoming message.
 
 ## Permissions & Privacy
-- **Admin turns (`role: admin`):** May use `send_invite`, `accept_request`, and `decline_request` as well as `!invite`, `!accept`, `!deny`, `!harness`, `!model`, `!thinking`, and `!stop`.
-- **Guest turns (`role: guest`):** `send_invite`, `accept_request`, and `decline_request` are blocked. If a guest asks for a privileged tool, call `request_tool_clearance(tool_name=...)` with **only the tool name**—never include the guest's prompt, arguments, or private context in the clearance request.
+- **Admin turns (`role: admin`):** May use `send_invite`, `accept_request`, and `decline_request` as well as `invite`, `join`, `pending`, `approve`/`deny`, `harness`, `provider`, `model`, and `thinking` (bare in DM, or prefixed with `!`).
+- **Guest turns (`role: guest`):** `send_invite`, `accept_request`, and `decline_request` are blocked, and `list_chats` / `get_messages` / `search_messages` are scoped to the guest's own `chat_id`. If a guest asks for a privileged tool, call `request_tool_clearance(tool_name=...)` with **only the tool name**—never include the guest's prompt, arguments, or private context in the clearance request.
 
 ## Setup (Isolated Agent Profile)
 ```sh

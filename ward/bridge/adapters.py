@@ -22,6 +22,8 @@ log = logging.getLogger("ward.bridge")
 def derive_session_id(account_jid: str, peer_jid: str, harness: str,
                       version: str = "1", nonce: int = 0) -> str:
     key = "%s|%s|%s|%s|%d" % (account_jid.lower(), peer_jid.lower().split("/", 1)[0], harness, version, nonce)
+    if harness == "opencode":
+        return "ses_" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:26]
     return str(uuid.uuid5(uuid.NAMESPACE_URL, key))
 
 
@@ -38,7 +40,8 @@ def chat_workdir(base_workdir: str, account_jid: str, chat_jid: str, harness_wor
 
 
 def build_prompt(chat_id: int, sender_jid: str, body: str, attachments: list[dict[str, Any]],
-                 sock_path: str, role: str = "admin", thinking: str = "", workdir: str = "") -> str:
+                 sock_path: str, role: str = "admin", thinking: str = "", workdir: str = "",
+                 card_name: str = "", persona: str = "") -> str:
     lines = [
         "[Ward XMPP Bridge]",
         "chat_id: %d" % chat_id,
@@ -72,13 +75,16 @@ def build_prompt(chat_id: int, sender_jid: str, body: str, attachments: list[dic
         for att in attachments:
             lines.append("  - %s (%s): %s" % (att.get("name") or "file", att.get("mime") or "",
                                               att.get("local_path") or ""))
+    if persona:
+        lines.append("[Active model card: %s]" % (card_name or "persona"))
+        lines.append(persona)
     lines.append("")
     lines.append(body)
     return "\n".join(lines)
 
 
 def build_argv(cfg: HarnessConfig, session_id: str, prompt: str, attachments: list[dict[str, Any]],
-               model: str = "", thinking: str = "") -> list[str]:
+               model: str = "", thinking: str = "", agent: str = "") -> list[str]:
     """Construct the CLI argument vector for launching or waking a harness."""
     kind = cfg.kind or cfg.name
     eff_model = model or cfg.model
@@ -88,9 +94,13 @@ def build_argv(cfg: HarnessConfig, session_id: str, prompt: str, attachments: li
         argv = [cfg.binary or "opencode", "run", "--auto"]
         if cfg.attach_url:
             argv += ["--attach", cfg.attach_url]
+        else:
+            argv += ["--standalone"]
         argv += ["--session", session_id]
         if eff_model:
             argv += ["--model", eff_model]
+        if agent:
+            argv += ["--agent", agent]
         if thinking and thinking not in ("none", "off"):
             argv += ["--variant", thinking]
         for f in files:
@@ -191,10 +201,18 @@ async def _post_webhook(url: str, payload: dict[str, Any], timeout: float) -> Ad
     return await aio.run_in_thread(post)
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _clean_output(text: str) -> str:
+    return _CTRL_RE.sub("", _ANSI_RE.sub("", text)).strip()
+
+
 async def run_harness(cfg: HarnessConfig, session_id: str, prompt: str, chat_id: int,
                       sender_jid: str, attachments: list[dict[str, Any]], sock_path: str,
                       model: str = "", thinking: str = "", role: str = "admin",
-                      workdir: str = "", on_proc=None) -> AdapterResult:
+                      workdir: str = "", on_proc=None, agent: str = "") -> AdapterResult:
     """Wake a running harness or launch its CLI headlessly."""
     kind = cfg.kind or cfg.name
     if kind == "webhook" and cfg.webhook_url:
@@ -210,11 +228,11 @@ async def run_harness(cfg: HarnessConfig, session_id: str, prompt: str, chat_id:
             "ward_socket": sock_path,
         }, cfg.timeout_s)
 
-    argv = build_argv(cfg, session_id, prompt, attachments, model=model, thinking=thinking)
+    argv = build_argv(cfg, session_id, prompt, attachments, model=model, thinking=thinking, agent=agent)
     cwd = os.path.expanduser(workdir or cfg.workspace) if (workdir or cfg.workspace) else None
     if cwd:
         os.makedirs(cwd, mode=0o700, exist_ok=True)
-    env = dict(os.environ, **cfg.env, WARD_SOCKET=sock_path, WARD_CHAT_ID=str(chat_id),
+    env = dict(os.environ, **cfg.env, NO_COLOR="1", WARD_SOCKET=sock_path, WARD_CHAT_ID=str(chat_id),
                WARD_SENDER_JID=sender_jid, WARD_SESSION_ID=session_id,
                WARD_BRIDGE_ROLE=role, WARD_THINKING=thinking,
                WARD_WORKDIR=cwd or "")
@@ -243,6 +261,42 @@ async def run_harness(cfg: HarnessConfig, session_id: str, prompt: str, chat_id:
         return AdapterResult(returncode=124, stderr="Harness timed out after %ss" % int(cfg.timeout_s))
     return AdapterResult(
         returncode=proc.returncode or 0,
-        stdout=out_b.decode("utf-8", "replace").strip(),
-        stderr=err_b.decode("utf-8", "replace").strip(),
+        stdout=_clean_output(out_b.decode("utf-8", "replace")),
+        stderr=_clean_output(err_b.decode("utf-8", "replace")),
+    )
+
+
+async def delete_session(cfg: HarnessConfig, session_id: str, workdir: str = "") -> AdapterResult:
+    """Delete a persisted harness session when the CLI supports it (currently opencode)."""
+    kind = cfg.kind or cfg.name
+    if kind != "opencode" or not session_id:
+        return AdapterResult(returncode=0)
+    argv = [cfg.binary or "opencode", "session", "delete"]
+    if cfg.attach_url:
+        argv += ["--attach", cfg.attach_url]
+    else:
+        argv += ["--standalone"]
+    argv.append(session_id)
+    cwd = os.path.expanduser(workdir or cfg.workspace) if (workdir or cfg.workspace) else None
+    if cwd:
+        os.makedirs(cwd, mode=0o700, exist_ok=True)
+    env = dict(os.environ, **cfg.env, NO_COLOR="1")
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=cwd,
+        env=env,
+    )
+    try:
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=min(cfg.timeout_s, 30.0))
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return AdapterResult(returncode=124, stderr="Session delete timed out")
+    return AdapterResult(
+        returncode=proc.returncode or 0,
+        stdout=_clean_output(out_b.decode("utf-8", "replace")),
+        stderr=_clean_output(err_b.decode("utf-8", "replace")),
     )
