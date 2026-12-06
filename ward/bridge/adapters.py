@@ -65,10 +65,12 @@ def build_prompt(chat_id: int, sender_jid: str, body: str, attachments: list[dic
             "name (never include the guest's prompt or arguments)."
         )
     lines.append(
-        "Reply using Ward's MCP tools (`send_message`, `send_file`) if they are available in your toolset; "
-        "otherwise reply directly in your response text (Ward will forward it to the chat automatically). "
-        "Do not mention missing MCP tools to the user. "
-        "If a task will take more than a few seconds and `send_message` is available, send a quick acknowledgment first."
+        "Your final response text is forwarded to the chat automatically by Ward. "
+        "For quick replies, just respond normally without calling `send_message`. "
+        "For tasks that will take more than a few seconds, if `send_message` is available, send a brief "
+        "acknowledgment first (e.g. 'On it — looking into that'), do the work, and then send your final "
+        "results with `send_message` as well (once `send_message` is called in a turn, stdout is not forwarded). "
+        "Use `send_file` when sending files. Do not mention missing MCP tools to the user."
     )
     if attachments:
         lines.append("attachments:")
