@@ -212,6 +212,105 @@ class BridgeTests(unittest.TestCase):
         asyncio.run(run())
         runner.close()
 
+    def test_per_chat_turn_queueing_and_stop(self):
+        from unittest.mock import patch
+
+        messaging = _FakeMessaging()
+        messaging.set_chat_state = lambda *_a, **_kw: None
+        chat = SimpleNamespace(id=10, account_id=1, jid="owner@ex.org", type="chat")
+        core = SimpleNamespace(
+            messaging=messaging,
+            accounts=SimpleNamespace(
+                list=lambda: [SimpleNamespace(id=1, jid="bot@ex.org")],
+                get=lambda _id: SimpleNamespace(id=1, jid="bot@ex.org"),
+            ),
+            sessions={1: SimpleNamespace(online=True)},
+            pq=SimpleNamespace(available=True),
+            omemo=SimpleNamespace(available=True),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = BridgeConfig(
+                owners=["owner@ex.org"],
+                debounce_ms=10,
+                workdir=tmp,
+                harnesses={"opencode": HarnessConfig(name="opencode", kind="opencode")},
+            )
+            runner = BridgeRunner(core, cfg, "")
+
+            active = 0
+            max_active = 0
+            prompts: list[str] = []
+            turn1_started = asyncio.Event()
+            turn1_release = asyncio.Event()
+            turn2_done = asyncio.Event()
+
+            async def fake_run_harness(_cfg, _sid, prompt, *_a, **_kw):
+                nonlocal active, max_active
+                active += 1
+                max_active = max(max_active, active)
+                prompts.append(prompt)
+                try:
+                    if len(prompts) == 1:
+                        turn1_started.set()
+                        await turn1_release.wait()
+                        return SimpleNamespace(returncode=0, stdout="reply-1", stderr="")
+                    turn2_done.set()
+                    return SimpleNamespace(returncode=0, stdout="reply-2", stderr="")
+                finally:
+                    active -= 1
+
+            async def run():
+                with patch("ward.bridge.runner.run_harness", side_effect=fake_run_harness):
+                    m1 = SimpleNamespace(outgoing=False, kind="text", sender_jid="owner@ex.org",
+                                         body="first prompt", attachments=[])
+                    await runner._handle_inbound(chat, m1, "owner@ex.org", is_admin=True)
+                    await asyncio.wait_for(turn1_started.wait(), timeout=2.0)
+
+                    # Two follow-up messages arrive mid-turn; both must queue instead of spawning parallel runs
+                    m2 = SimpleNamespace(outgoing=False, kind="text", sender_jid="owner@ex.org",
+                                         body="follow up A", attachments=[])
+                    m3 = SimpleNamespace(outgoing=False, kind="text", sender_jid="owner@ex.org",
+                                         body="follow up B", attachments=[])
+                    await runner._handle_inbound(chat, m2, "owner@ex.org", is_admin=True)
+                    await runner._handle_inbound(chat, m3, "owner@ex.org", is_admin=True)
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(max_active, 1)
+                    self.assertEqual(len(prompts), 1)
+
+                    # Status reports both Running and Queued count
+                    await runner._run_command(chat, "status", "", is_admin=True)
+                    self.assertIn("Running: yes | Queued: 2", messaging.sent[-1][1])
+
+                    # Release turn 1 -> turn 2 should automatically drain with both follow-ups merged
+                    turn1_release.set()
+                    await asyncio.wait_for(turn2_done.wait(), timeout=2.0)
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(max_active, 1)
+                    self.assertEqual(len(prompts), 2)
+                    self.assertIn("follow up A\nfollow up B", prompts[1])
+                    self.assertIn((10, "reply-1"), messaging.sent)
+                    self.assertIn((10, "reply-2"), messaging.sent)
+
+                    # Test stop cancels active turn AND drops queued follow-ups
+                    turn1_started.clear()
+                    turn1_release.clear()
+                    prompts.clear()
+                    m4 = SimpleNamespace(outgoing=False, kind="text", sender_jid="owner@ex.org",
+                                         body="long turn", attachments=[])
+                    await runner._handle_inbound(chat, m4, "owner@ex.org", is_admin=True)
+                    await asyncio.wait_for(turn1_started.wait(), timeout=2.0)
+                    m5 = SimpleNamespace(outgoing=False, kind="text", sender_jid="owner@ex.org",
+                                         body="should be dropped", attachments=[])
+                    await runner._handle_inbound(chat, m5, "owner@ex.org", is_admin=True)
+                    await runner._run_command(chat, "stop", "", is_admin=True)
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(len(prompts), 1)
+                    st = runner._state_for(chat.id, True)
+                    self.assertEqual(st.pending_texts, [])
+
+            asyncio.run(run())
+            runner.close()
+
 
 if __name__ == "__main__":
     unittest.main()

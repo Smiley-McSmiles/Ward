@@ -44,6 +44,8 @@ class ChatState:
     is_admin: bool = True
     pending_texts: list[str] = field(default_factory=list)
     pending_atts: list[dict[str, Any]] = field(default_factory=list)
+    pending_sender: str = ""
+    pending_is_admin: bool = True
     debounce_task: asyncio.Task | None = None
     run_task: asyncio.Task | None = None
     proc: Any = None
@@ -377,19 +379,41 @@ class BridgeRunner:
             st.pending_texts.append(msg.body)
         for att in msg.attachments:
             st.pending_atts.append(att)
+        st.pending_sender = sender
+        st.pending_is_admin = is_admin
 
+        # If a turn is already running for this chat, keep the follow-up queued; the active
+        # turn's finally block will drain pending messages once it finishes (no parallel
+        # processes racing on the same session ID).
+        if st.run_task and not st.run_task.done():
+            return
+
+        self._schedule_flush(chat, sender, st, is_admin=is_admin)
+
+    def _schedule_flush(self, chat, sender: str, st: ChatState, is_admin: bool = True,
+                        delay_ms: int | None = None) -> None:
         if st.debounce_task and not st.debounce_task.done():
             st.debounce_task.cancel()
+        wait_ms = self.config.debounce_ms if delay_ms is None else delay_ms
 
         async def flush() -> None:
-            if self.config.debounce_ms > 0:
-                await asyncio.sleep(self.config.debounce_ms / 1000.0)
-            await self._dispatch_turn(chat, sender, st, is_admin=is_admin)
+            if wait_ms > 0:
+                await asyncio.sleep(wait_ms / 1000.0)
+            if st.run_task and not st.run_task.done():
+                return
+            await self._dispatch_turn(chat, st.pending_sender or sender, st, is_admin=st.pending_is_admin)
 
         st.debounce_task = aio.spawn(flush())
 
     def _stop_turn(self, st: ChatState) -> bool:
         stopped = False
+        if st.debounce_task and not st.debounce_task.done():
+            st.debounce_task.cancel()
+            stopped = True
+        if st.pending_texts or st.pending_atts:
+            st.pending_texts.clear()
+            st.pending_atts.clear()
+            stopped = True
         if st.run_task and not st.run_task.done():
             st.run_task.cancel()
             stopped = True
@@ -635,16 +659,20 @@ class BridgeRunner:
             reply = "Stopped the running `%s` turn." % st.harness if self._stop_turn(st) else "Nothing is running right now."
         elif cmd == "status":
             running = bool(st.run_task and not st.run_task.done())
+            queued = len(st.pending_texts) + len(st.pending_atts)
             pq = bool(getattr(self.core, "pq", None) and self.core.pq.available)
             omemo = bool(self.core.omemo and self.core.omemo.available)
-            reply = "Harness: `%s` | %s | Thinking: `%s` | Running: %s | PQ: %s | OMEMO: %s" % (
+            q_part = " | Queued: %d" % queued if queued else ""
+            reply = "Harness: `%s` | %s | Thinking: `%s` | Running: %s%s | PQ: %s | OMEMO: %s" % (
                 st.harness, self._model_label(st), st.thinking or "default",
-                "yes" if running else "no", "on" if pq else "off", "on" if omemo else "off")
+                "yes" if running else "no", q_part, "on" if pq else "off", "on" if omemo else "off")
         else:
             return
         await self.core.messaging.send_text(chat, reply)
 
     async def _dispatch_turn(self, chat, sender_jid: str, st: ChatState, is_admin: bool = True) -> None:
+        if st.run_task and not st.run_task.done():
+            return
         texts = list(st.pending_texts)
         raw_atts = list(st.pending_atts)
         st.pending_texts.clear()
@@ -699,6 +727,7 @@ class BridgeRunner:
 
         async def execute() -> None:
             st.replied_via_mcp = False
+            cancelled = False
             log.info("Bridge launching harness=%s model=%s thinking=%s chat=%s",
                      st.harness, st.model or "default", st.thinking or "default", chat.jid)
             typing_task = aio.spawn(typing_keepalive())
@@ -717,6 +746,7 @@ class BridgeRunner:
                 elif self.config.fallback_stdout and res.stdout and not st.replied_via_mcp:
                     await self.core.messaging.send_text(chat, res.stdout)
             except asyncio.CancelledError:
+                cancelled = True
                 raise
             except Exception as e:
                 log.exception("Bridge turn failed")
@@ -728,5 +758,10 @@ class BridgeRunner:
                 except Exception:
                     pass
                 st.proc = None
+                if st.run_task is asyncio.current_task():
+                    st.run_task = None
+                if not cancelled and (st.pending_texts or st.pending_atts):
+                    self._schedule_flush(chat, st.pending_sender or sender_jid, st,
+                                         is_admin=st.pending_is_admin, delay_ms=0)
 
         st.run_task = aio.spawn(execute())
