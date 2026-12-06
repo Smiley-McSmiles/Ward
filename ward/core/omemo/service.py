@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import contextvars
 import copy
+import json
 import logging
 import os
 import time
@@ -290,6 +291,7 @@ class OmemoService(GObject.Object):
         await aio.run_in_thread(_load_etree)
         acc = session.account
         storage = WardStorage(self.core.db, acc.id)
+        await self._repair_device_lists(storage)
         # the internal option _omemo_backends (legacy | omemo2) lets the test-suite play an older client
         only = acc.options.get("_omemo_backends") or os.environ.get("WARD_OMEMO_BACKENDS", "")
         backends: list[Any] = [] if only == "legacy" else [twomemo.Twomemo(storage)]
@@ -561,12 +563,97 @@ class OmemoService(GObject.Object):
                     n += 1
         return n
 
+    @staticmethod
+    async def _repair_device_lists(storage: WardStorage) -> None:
+        """Ensure every device ID in /devices/<jid>/list and /<ns>/<jid>/device_ids has its backing rows;
+        otherwise python-omemo raises Maybe.fromJust: Nothing on startup.
+        Note: storage.dump() returns raw JSON-encoded strings."""
+        dump = await storage.dump()
+        changed = False
+        for k, raw in list(dump.items()):
+            if not (k.startswith("/devices/") and k.endswith("/list")) and not k.endswith("/device_ids"):
+                continue
+            try:
+                v = json.loads(raw) if isinstance(raw, str) else raw
+            except Exception:
+                continue
+            if not isinstance(v, list):
+                continue
+            if k.startswith("/devices/") and k.endswith("/list"):
+                prefix = k[:-len("/list")]
+                cleaned = [did for did in v if f"{prefix}/{did}/active" in dump]
+            else:
+                prefix = k[:-len("/device_ids")]
+                cleaned = [did for did in v if f"{prefix}/{did}/double_ratchet" in dump]
+            if len(cleaned) != len(v):
+                dump[k] = json.dumps(cleaned)
+                changed = True
+        if changed:
+            await storage.replace_all(dump)
+
     async def remove_inactive_own_devices(self, session) -> int:
+        """Compare local OMEMO keys against the live server device lists, remove inactive devices
+        (server bundles + stale local device/session rows), prune orphan bundles, and ensure this
+        device is published."""
+        m = await self.manager(session)
+        acc = session.account
+        # 1. Fetch live server lists first so we never clean against a stale cache.
+        with contextlib.suppress(Exception):
+            await self.refresh(session, session.jid, force=True)
+        with contextlib.suppress(Exception):
+            await self.review(session, session.jid)
+        # 2. Remove any inactive own devices from lists & PEP bundles.
         n = 0
+        inactive_ids: set[int] = set()
         for d in await self.devices(session, session.jid):
             if d.inactive and not d.this_device:
-                await self.remove_own_device(session, int(d.device_id))
-                n += 1
+                did = int(d.device_id)
+                inactive_ids.add(did)
+                with contextlib.suppress(Exception):
+                    await self.remove_own_device(session, did)
+                    n += 1
+        # 3. Also purge stale local device/session rows in omemo_store for inactive own devices
+        #    AND prune them from /devices/<jid>/list and /<ns>/<jid>/device_ids so python-omemo stays consistent.
+        if inactive_ids:
+            storage = WardStorage(self.core.db, acc.id)
+            dump = await storage.dump()
+            keep = {}
+            changed = False
+            list_key = f"/devices/{session.jid}/list"
+            dev_id_suffix = f"/{session.jid}/device_ids"
+            for k, raw in dump.items():
+                if k == list_key or k.endswith(dev_id_suffix):
+                    try:
+                        v = json.loads(raw) if isinstance(raw, str) else raw
+                    except Exception:
+                        keep[k] = raw
+                        continue
+                    if isinstance(v, list):
+                        cleaned = [did for did in v if did not in inactive_ids]
+                        keep[k] = json.dumps(cleaned)
+                        if len(cleaned) != len(v):
+                            changed = True
+                        continue
+                drop = False
+                if session.jid in k:
+                    for did in inactive_ids:
+                        if f"/{did}/" in k or k.endswith(f"/{did}"):
+                            drop = True
+                            break
+                if drop:
+                    changed = True
+                else:
+                    keep[k] = raw
+            if changed:
+                await storage.replace_all(keep)
+                self._forget_account(acc.id)
+                await self.manager(session)
+        # 4. Prune orphaned OMEMO 2 bundles on the server and re-sync live state.
+        with contextlib.suppress(Exception):
+            n += await self.prune_orphan_bundles(session)
+        with contextlib.suppress(Exception):
+            await self.refresh(session, session.jid, force=True)
+            await self.review(session, session.jid)
         return n
 
     async def forget_legacy(self, session) -> int:
@@ -796,6 +883,23 @@ class OmemoService(GObject.Object):
         inside, outside = stanzas.split_content(el)
         body = el.findtext("{%s}body" % stanzas.NS_CLIENT)
         to_jid = chat.jid
+        # If none of the actual recipients advertise OMEMO 2 (e.g. Gajim / legacy OMEMO 0.3 clients),
+        # encrypt the entire stanza (including carbons for our own devices) with legacy OMEMO rather
+        # than emitting a split NS2+NS1 hybrid stanza.
+        peer_recipients = {r for r in recipients if r != acc.jid}
+        if not force and self.legacy_enabled and body is not None and peer_recipients:
+            peer_has_ns2 = any(
+                NS2 in d.namespaces and any(a for _ns, a in d.active)
+                for jid in peer_recipients
+                for d in self._devices.get((acc.id, jid), ())
+            )
+            peer_has_ns1 = any(
+                NS1 in d.namespaces and any(a for _ns, a in d.active)
+                for jid in peer_recipients
+                for d in self._devices.get((acc.id, jid), ())
+            )
+            if not peer_has_ns2 and peer_has_ns1:
+                force = "omemo-legacy"
         plaintexts: dict[str, bytes] = {}
         order: list[str] = []
         if force != "omemo-legacy":

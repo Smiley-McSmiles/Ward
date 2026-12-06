@@ -134,13 +134,15 @@ class DevicesDialog(BaseDialog):
                                  tooltip_text=_("Import their key from a file (for example exported from GPGMan)"))
                 imp.connect("clicked", lambda *_: self._import_pgp())
                 self.pgp_group.set_header_suffix(imp)
+        self._rm_row: Adw.ActionRow | None = None
         if self.own and omemo_ok:
             tools = self.group(_("Manage"), _("Back up this device's encryption keys before reinstalling Ward or "
                                               "moving to another computer"))
             rm = Adw.ActionRow(title=_("Remove inactive devices"), activatable=True,
-                               subtitle=_("Devices that have not been used for a long time"))
+                               subtitle=_("Compare with the server and remove stale keys & bundles"))
             rm.connect("activated", lambda *_: self._remove_inactive())
             tools.add(rm)
+            self._rm_row = rm
             expd = Adw.ActionRow(title=_("Export this device…"), activatable=True,
                                  subtitle=_("Its OMEMO identity and sessions, in a passphrase-protected file"))
             expd.connect("activated", lambda *_: self._export_device())
@@ -179,7 +181,76 @@ class DevicesDialog(BaseDialog):
             rst_pq.connect("activated", lambda *_: self._reset_pq_identity())
             pq_tools.add(rst_pq)
         self._load_seq = 0
+        self._busy = False
+        self._status_revealer = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN)
+        status_wrap = Gtk.Box(halign=Gtk.Align.CENTER, margin_top=8, margin_bottom=6)
+        status_pill = Gtk.Box(spacing=8, css_classes=["status-pill"])
+        self._status_spinner = Adw.Spinner() if hasattr(Adw, "Spinner") else Gtk.Spinner(spinning=False)
+        self._status_label = Gtk.Label(label="", css_classes=["caption"])
+        status_pill.append(self._status_spinner)
+        status_pill.append(self._status_label)
+        status_wrap.append(status_pill)
+        self._status_revealer.set_child(status_wrap)
+        self.view.add_top_bar(self._status_revealer)
+
+        self._ref_btn: Gtk.Button | None = None
+        if hasattr(self, "header") and self.header is not None:
+            ref_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=_("Refresh device list from server"))
+            ref_btn.connect("clicked", lambda *_: self._force_refresh())
+            self.header.pack_end(ref_btn)
+            self._ref_btn = ref_btn
         self.refresh()
+
+    def _set_busy(self, busy: bool, text: str = "") -> None:
+        self._busy = busy
+        if self._ref_btn is not None:
+            self._ref_btn.set_sensitive(not busy)
+        if self._rm_row is not None:
+            self._rm_row.set_sensitive(not busy)
+        if busy:
+            self._status_label.set_text(text)
+            if hasattr(self._status_spinner, "set_spinning"):
+                self._status_spinner.set_spinning(True)
+            self._status_revealer.set_reveal_child(True)
+        else:
+            if hasattr(self._status_spinner, "set_spinning"):
+                self._status_spinner.set_spinning(False)
+            self._status_revealer.set_reveal_child(False)
+
+    def _force_refresh(self) -> None:
+        if self._busy:
+            return
+        self._set_busy(True, _("Refreshing device lists from server…"))
+
+        async def go():
+            s = online_session(self.core, self.acc)
+            omemo_n = 0
+            pq_n = 0
+            if self.core.omemo is not None and self.core.omemo.available:
+                await self.core.omemo.refresh(s, self.jid, force=True)
+                await self.core.omemo.review(s, self.jid)
+                omemo_n = len(await self.core.omemo.devices(s, self.jid))
+            pq = getattr(self.core, "pq", None)
+            if pq is not None and pq.available:
+                await pq.refresh_devices(s, self.jid, force=True)
+                pq_n = len(await pq.list_devices(s, self.jid, refresh=False))
+            return omemo_n, pq_n
+
+        def on_done(res):
+            self._set_busy(False)
+            omemo_n, pq_n = res
+            parts = []
+            if pq_n:
+                parts.append(_("%d Ward PQ") % pq_n)
+            parts.append(_("%d OMEMO") % omemo_n)
+            self.toasts.add_toast(Adw.Toast(title=_("Refreshed: %s") % ", ".join(parts)))
+            self.refresh()
+
+        def on_err(e):
+            self._set_busy(False)
+            self.toasts.add_toast(Adw.Toast(title=_("Refresh failed: %s") % e))
+
+        widgets.run(self.toasts, go(), done=on_done, on_error=on_err)
 
     # ------------------------------------------------------------------ loading
     def refresh(self) -> None:
@@ -374,17 +445,33 @@ class DevicesDialog(BaseDialog):
                                                              done=lambda _r: self.refresh()))
 
     def _remove_inactive(self) -> None:
+        if self._busy:
+            return
+        self._set_busy(True, _("Checking server & cleaning inactive keys…"))
+
         async def go():
             s = online_session(self.core, self.acc)
             n = await self.core.omemo.remove_inactive_own_devices(s)
-            # A device that was removed earlier can still leave its bundle on the server; deleting the
-            # device list entry alone does not stop clients that read bundle items as devices from
-            # encrypting for it.  This also cleans up what older Ward versions left behind.
-            with contextlib.suppress(Exception):
-                await self.core.omemo.prune_orphan_bundles(s)
+            pq = getattr(self.core, "pq", None)
+            if pq is not None and pq.available:
+                with contextlib.suppress(Exception):
+                    n += await pq.remove_inactive_own_devices(s)
             return n
-        widgets.run(self.toasts, go(), done=lambda n: (self.toasts.add_toast(Adw.Toast(
-            title=_("Removed %d devices") % n)), self.refresh()))
+
+        def on_done(n: int) -> None:
+            self._set_busy(False)
+            msg = (
+                _("Cleaned up %d inactive devices/bundles") % n
+                if n else _("No inactive devices or stale bundles found")
+            )
+            self.toasts.add_toast(Adw.Toast(title=msg))
+            self.refresh()
+
+        def on_err(e) -> None:
+            self._set_busy(False)
+            self.toasts.add_toast(Adw.Toast(title=_("Cleanup failed: %s") % e))
+
+        widgets.run(self.toasts, go(), done=on_done, on_error=on_err)
 
     def _forget_legacy(self) -> None:
         def go(resp):

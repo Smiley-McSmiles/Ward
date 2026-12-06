@@ -183,3 +183,15 @@ button.message-meta { padding: 0 4px; min-height: 0; min-width: 0; font-weight: 
 .call-video-status { padding: 4px 10px; border-radius: 8px; }
 .call-line { margin: 6px 0; padding: 6px 12px; border-radius: 12px; background-color: alpha(currentColor, 0.06); }
 .call-line.missed { color: @error_color; }
+
+/* stateful progress pill (e.g. device refresh / cleanup) */
+.status-pill {
+  background-color: @card_bg_color;
+  color: @window_fg_color;
+  border-radius: 999px;
+  border: 1px solid alpha(@window_fg_color, 0.12);
+  box-shadow: 0 2px 6px alpha(black, 0.14);
+  padding: 6px 14px 6px 12px;
+}
+.status-pill spinner { color: @accent_color; }
+.status-pill label { font-weight: 500; }

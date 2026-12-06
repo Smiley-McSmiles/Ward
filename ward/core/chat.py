@@ -383,7 +383,7 @@ class ChatService(GObject.Object):
 
         # --- strangers
         is_request = False
-        if not inc.outgoing and not is_pm and chat is None:
+        if not inc.outgoing and not is_pm and chat is None and peer_bare != acc.jid:
             contact = self.core.roster.contacts.get(acc.id, peer_bare)
             if contact is not None and contact.blocked:
                 return
