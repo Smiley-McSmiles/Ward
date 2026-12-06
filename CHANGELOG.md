@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.1.4 (2026-12-06)
+
+- **Ward PQ prekey reliability**: Randomly select one-time prekeys (`opk` / `pqopk`) in `ward_pq`, force live bundle fetches when establishing new sessions, and always republish the updated PEP bundle after consuming a prekey.
+- **Bridge key management & turn queueing**: Add admin `keys [refresh / reset] [jid]` command to inspect, refresh, or reset PQ/OMEMO sessions from chat; add per-chat turn queueing (`Queued: N` in `status`), clean process-group `stop` termination, and fix help table formatting.
+- **OMEMO & Devices dialog fixes**: Repair orphaned OMEMO device-list entries on startup/refresh, force live PEP refreshes, fix legacy OMEMO carbons and self-chat requests, and polish Libadwaita device status pills.
+
 ## v1.1.3 (2026-12-05)
 
 - **Native LaTeX math rendering**: Support inline (`$...$`, `\(...\)`) and display (`$$...$$`, `\[...\]`) LaTeX formulas natively without a WebView—including stacked fractions, big operators with limits (`\sum`, `\prod`, `\int`, `\lim`), square roots with overbars, matrices/cases, currency-safe parsing, `Ctrl`+`+`/`-` zoom scaling, and **Save as `.tex`** / **Copy LaTeX** buttons.
