@@ -370,6 +370,24 @@ class Preferences:
                 "emblem-ok-symbolic" if pq.available else "dialog-information-symbolic"
             ))
             enc.add(pq_row)
+            if pq.available:
+                repair_row = Adw.ActionRow(
+                    title=_("Repair Ward PQ"),
+                    subtitle=_("Rotate prekeys, clear broken sessions, and republish bundle (keeps your identity)"),
+                    activatable=True,
+                )
+                repair_row.add_suffix(Gtk.Image.new_from_icon_name("view-refresh-symbolic"))
+                repair_row.connect("activated", lambda *_: self._pick_account_then(self._repair_pq))
+                enc.add(repair_row)
+        if enc is not None:
+            diag_row = Adw.ActionRow(
+                title=_("Encryption Diagnostics"),
+                subtitle=_("Check live PEP device lists, prekey health, and recent encryption errors"),
+                activatable=True,
+            )
+            diag_row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+            diag_row.connect("activated", lambda *_: self._pick_account_then(self._show_diagnostics))
+            enc.add(diag_row)
         if self.core.omemo is None or not deps.legacy_omemo_available():
             if enc is not None:
                 row = Adw.ActionRow(title=_("Install encryption support…") if self.core.omemo is None
@@ -410,6 +428,55 @@ class Preferences:
         from .trust import DevicesDialog
 
         DevicesDialog(self.window, acc, acc.jid).present(self.d)
+
+    def _pick_account_then(self, callback) -> None:
+        accounts = self.core.accounts.list()
+        if not accounts:
+            compat.toast(self.d, _("Add an account first"))
+            return
+        if len(accounts) == 1:
+            callback(accounts[0])
+            return
+        from .dialogs import AccountPicker
+
+        AccountPicker(self.window, callback).present(self.d)
+
+    def _repair_pq(self, acc: AccountItem) -> None:
+        pq = getattr(self.core, "pq", None)
+        if pq is None or not pq.available:
+            compat.toast(self.d, _("Ward PQ is not available"))
+            return
+
+        def go(resp: str) -> None:
+            if resp != "repair":
+                return
+
+            async def run_repair() -> str:
+                from types import SimpleNamespace
+
+                session = self.core.sessions.get(acc.id) or SimpleNamespace(account=acc, jid=acc.jid, online=False)
+                return await pq.repair(session)
+
+            widgets.run(
+                self.d,
+                run_repair(),
+                done=lambda msg: compat.toast(self.d, msg),
+                error=_("Repair Ward PQ failed"),
+            )
+
+        compat.alert(
+            self.d,
+            _("Repair Ward PQ for %s?") % acc.jid,
+            _("This keeps your device identity and verified fingerprints, rotates your signed prekeys and "
+              "one-time prekeys, clears stored peer PQ sessions so contacts cleanly re-handshake, and "
+              "republishes your bundle to the server."),
+            [("cancel", _("Cancel"), ""), ("repair", _("Repair"), "suggested")],
+            go,
+            default="repair",
+        )
+
+    def _show_diagnostics(self, acc: AccountItem) -> None:
+        EncryptionDiagnosticsDialog(self.window, acc).present(self.d)
 
     def _page_storage(self, page, groups) -> None:
         g = Adw.PreferencesGroup(title=_("Usage"))
@@ -468,6 +535,95 @@ def _report_dialog(parent) -> None:
     from .dialogs import text_view_dialog
 
     text_view_dialog(parent, _("Libraries"), deps.report())
+
+
+class EncryptionDiagnosticsDialog:
+    """Modal Adw.Dialog showing a live monospace encryption health report with Copy Report and Re-run."""
+
+    def __init__(self, window, acc: AccountItem):
+        self.window = window
+        self.core = window.core
+        self.acc = acc
+        self.dialog = compat.Dialog(_("Encryption Diagnostics"), 580, 540)
+        self.toasts = Adw.ToastOverlay()
+        tv = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        self.rerun_btn = Gtk.Button(label=_("Re-run"))
+        self.rerun_btn.connect("clicked", lambda *_: self._run())
+        header.pack_start(self.rerun_btn)
+        self.copy_btn = Gtk.Button(label=_("Copy Report"), css_classes=["suggested-action"])
+        self.copy_btn.connect("clicked", lambda *_: self._copy())
+        header.pack_end(self.copy_btn)
+        tv.add_top_bar(header)
+
+        self.view = Gtk.TextView(
+            editable=False,
+            monospace=True,
+            wrap_mode=Gtk.WrapMode.WORD_CHAR,
+            top_margin=12,
+            bottom_margin=12,
+            left_margin=12,
+            right_margin=12,
+        )
+        sc = Gtk.ScrolledWindow(vexpand=True)
+        sc.set_child(self.view)
+        tv.set_content(sc)
+        self.toasts.set_child(tv)
+        self.dialog.set_child(self.toasts)
+        self._closed = False
+        self._report = ""
+        self.dialog.on_closed(self._on_closed)
+        lifetime.forget_when_closed(self, self.dialog.widget)
+        self._run()
+
+    def _on_closed(self) -> None:
+        self._closed = True
+        w = self.dialog.widget
+        GLib.idle_add(lambda: lifetime.disconnect_all(w) and False)
+
+    def present(self, parent: Gtk.Widget) -> None:
+        self.dialog.present(parent)
+
+    def _copy(self) -> None:
+        if not self._report:
+            return
+        widgets.copy_text(self.copy_btn, self._report)
+        self.toasts.add_toast(Adw.Toast(title=_("Diagnostics report copied"), timeout=3))
+
+    def _run(self) -> None:
+        self.rerun_btn.set_sensitive(False)
+        self.copy_btn.set_sensitive(False)
+        self.view.get_buffer().set_text(_("Running encryption diagnostics…"))
+        ref = weakref.ref(self)
+
+        async def go() -> str:
+            from types import SimpleNamespace
+
+            session = self.core.sessions.get(self.acc.id) or SimpleNamespace(
+                account=self.acc, jid=self.acc.jid, online=False
+            )
+            return await self.core.e2e.diagnostics_report(session)
+
+        def done(text: str) -> None:
+            dlg = ref()
+            if dlg is None or dlg._closed:
+                return
+            dlg._report = text
+            dlg.view.get_buffer().set_text(text)
+            dlg.rerun_btn.set_sensitive(True)
+            dlg.copy_btn.set_sensitive(True)
+
+        def err(exc: Exception) -> None:
+            dlg = ref()
+            if dlg is None or dlg._closed:
+                return
+            msg = _("Diagnostics failed: %s") % exc
+            dlg._report = msg
+            dlg.view.get_buffer().set_text(msg)
+            dlg.rerun_btn.set_sensitive(True)
+            dlg.copy_btn.set_sensitive(True)
+
+        widgets.run(self.toasts, go(), done=done, on_error=err, loads=True)
 
 
 def _spawn(argv: list[str]) -> None:

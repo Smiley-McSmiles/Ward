@@ -11,6 +11,9 @@ non-anonymous."""
 from __future__ import annotations
 
 import logging
+import time
+from collections import deque
+from typing import Any
 from xml.etree import ElementTree as ET
 
 from ..i18n import _
@@ -25,9 +28,121 @@ except Exception:
 log = logging.getLogger("ward.e2e")
 
 
+def _format_age(seconds: int | None) -> str:
+    if seconds is None:
+        return "never"
+    if seconds < 60:
+        return "%ds ago" % seconds
+    if seconds < 3600:
+        return "%dm ago" % (seconds // 60)
+    if seconds < 86400:
+        return "%dh ago" % (seconds // 3600)
+    return "%dd %dh ago" % (seconds // 86400, (seconds % 86400) // 3600)
+
+
 class E2E:
+    MAX_RECENT_ERRORS = 20
+
     def __init__(self, core):
         self.core = core
+        self._recent_errors: deque[dict[str, Any]] = deque(maxlen=self.MAX_RECENT_ERRORS)
+
+    def record_error(self, protocol: str, context: str, detail: str, account_id: int = 0) -> None:
+        """Record a recent encryption/decryption error in the in-memory ring buffer."""
+        self._recent_errors.append({
+            "timestamp": int(time.time()),
+            "protocol": protocol,
+            "context": context,
+            "detail": str(detail),
+            "account_id": int(account_id or 0),
+        })
+
+    def recent_errors(self, account_id: int | None = None) -> list[dict[str, Any]]:
+        if account_id is None:
+            return list(self._recent_errors)
+        return [e for e in self._recent_errors if e["account_id"] in (0, account_id)]
+
+    async def diagnostics_report(self, session) -> str:
+        """Run live PQ and OMEMO diagnostics for a session and format a monospace health report."""
+        acc = session.account
+        ts = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+        lines = [
+            "=== Ward Encryption Diagnostics ===",
+            "Account: %s" % acc.jid,
+            "Status:  %s" % ("online" if session.online else "offline"),
+            "Time:    %s" % ts,
+            "",
+        ]
+
+        # Ward PQ section
+        lines.append("[Ward PQ (PQXDH + SPQR)]")
+        pq = getattr(self.core, "pq", None)
+        if pq is None:
+            lines.append("  Status: unavailable")
+        else:
+            try:
+                d = await pq.diagnostics(session)
+            except Exception as e:
+                lines.append("  Error:  %s" % e)
+            else:
+                lines.append("  Available:         %s" % ("yes" if d.get("available") else "no"))
+                lines.append("  Ready:             %s" % ("yes" if d.get("ready") else "no"))
+                lines.append("  Device ID:         %s" % (d.get("device_id") if d.get("device_id") is not None else "none"))
+                if d.get("fingerprint"):
+                    fp = d["fingerprint"]
+                    lines.append("  Fingerprint:       %s...%s" % (fp[:16], fp[-8:]))
+                lines.append("  Remaining OPKs:    %d" % int(d.get("opk_count", 0)))
+                lines.append("  Remaining PQOPKs:  %d" % int(d.get("pqopk_count", 0)))
+                lines.append("  Active sessions:   %d" % int(d.get("session_count", 0)))
+                lines.append("  Last SPK rotation: %s" % _format_age(d.get("last_spk_rotation_age_s")))
+                if d.get("pep_checked"):
+                    listed_str = "YES" if d.get("pep_listed") else "NO (missing!)"
+                    bundle_str = "YES" if d.get("pep_bundle_present") else "NO (missing!)"
+                    lines.append("  PEP device list:   %s (%d own device(s))" % (listed_str, int(d.get("pep_device_count", 0))))
+                    lines.append("  PEP own bundle:    %s" % bundle_str)
+                else:
+                    lines.append("  PEP check:         skipped (offline)")
+                if d.get("pep_error"):
+                    lines.append("  PEP error:         %s" % d["pep_error"])
+
+        lines.append("")
+        lines.append("[OMEMO 2 / Legacy OMEMO]")
+        omemo = getattr(self.core, "omemo", None)
+        if omemo is None:
+            lines.append("  Status: not installed")
+        else:
+            try:
+                od = await omemo.diagnostics(session)
+            except Exception as e:
+                lines.append("  Error:  %s" % e)
+            else:
+                lines.append("  Available:         %s" % ("yes" if od.get("available") else "no"))
+                lines.append("  Ready:             %s" % ("yes" if od.get("ready") else "no"))
+                lines.append("  Device ID:         %s" % (od.get("device_id") if od.get("device_id") is not None else "none"))
+                lines.append("  Active sessions:   %d" % int(od.get("session_count", 0)))
+                lines.append("  Legacy OMEMO:      %s" % ("enabled" if od.get("legacy_enabled") else "disabled"))
+                if od.get("pep_checked"):
+                    o2_str = "YES" if od.get("pep_omemo2_listed") else "NO (missing!)"
+                    lines.append("  PEP OMEMO 2 list:  %s (%d own device(s))" % (o2_str, int(od.get("pep_omemo2_count", 0))))
+                    if od.get("legacy_enabled"):
+                        o1_str = "YES" if od.get("pep_legacy_listed") else "NO (missing!)"
+                        lines.append("  PEP legacy list:   %s (%d own device(s))" % (o1_str, int(od.get("pep_legacy_count", 0))))
+                else:
+                    lines.append("  PEP check:         skipped (offline)")
+                if od.get("pep_error"):
+                    lines.append("  PEP error:         %s" % od["pep_error"])
+
+        lines.append("")
+        errs = self.recent_errors(acc.id)
+        lines.append("[Recent Encryption Errors (%d)]" % len(errs))
+        if not errs:
+            lines.append("  None")
+        else:
+            for err in reversed(errs):
+                ets = time.strftime("%H:%M:%S", time.gmtime(err["timestamp"]))
+                lines.append("  [%s] %s (%s): %s" % (ets, err["protocol"], err["context"], err["detail"]))
+
+        return "\n".join(lines)
 
     # ------------------------------------------------------------------ policy
     def policy(self, chat) -> str:

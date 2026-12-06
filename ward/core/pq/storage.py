@@ -61,6 +61,34 @@ class PqStorage:
     async def save_session(self, jid: str, device_id: int, session_state: dict[str, Any]) -> None:
         await self.put(self.session_key(jid, device_id), session_state)
 
+    async def delete_session(self, jid: str, device_id: int) -> bool:
+        key = self.session_key(jid, device_id)
+
+        def job(conn) -> bool:
+            return conn.execute(
+                "DELETE FROM pq_store WHERE account_id = ? AND key = ?",
+                (self.account_id, key),
+            ).rowcount > 0
+
+        return await self.db.run(job)
+
+    async def clear_sessions(self) -> int:
+        """Delete all stored peer PQ sessions for this account while preserving identity and trust."""
+        def job(conn) -> int:
+            return conn.execute(
+                "DELETE FROM pq_store WHERE account_id = ? AND key LIKE 'session:%'",
+                (self.account_id,),
+            ).rowcount
+
+        return await self.db.run(job)
+
+    async def count_sessions(self) -> int:
+        cnt = await self.db.scalar(
+            "SELECT COUNT(*) FROM pq_store WHERE account_id = ? AND key LIKE 'session:%'",
+            (self.account_id,),
+        )
+        return int(cnt or 0)
+
     async def load_sessions_for(self, targets: Iterable[tuple[str, int]]) -> dict[str, dict[str, Any]]:
         """Load session states mapped as '<bare_jid>:<device_id>' -> state."""
         wanted = {"%s:%d" % (util.bare(j), int(d)): "session:%s:%d" % (util.bare(j), int(d)) for j, d in targets}

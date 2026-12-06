@@ -34,6 +34,7 @@ log = logging.getLogger("ward.pq")
 OPEN = {"pubsub#access_model": "open", "pubsub#persist_items": "true"}
 DEFAULT_OPKS = 100
 DEFAULT_PQOPKS = 100
+SELF_HEAL_COOLDOWN_S = 300.0
 
 
 class PqNoPeerDevices(EncryptionBlocked):
@@ -68,10 +69,17 @@ class PqService(GObject.Object):
         self._bundle_cache: dict[tuple[int, str, int], dict[str, Any]] = {}
         self._history_syncing: set[int] = set()
         self._undecided_counts: dict[tuple[int, str], int] = {}
+        self._heal_cooldowns: dict[tuple[int, str, int], float] = {}
         core.pep.register(
             pq_stanzas.NS_PQ_DEVICES,
             lambda s, f, i, r: self.on_devices_event(s, f, i, r),
         )
+
+    def _record_error(self, op: str, target: str, detail: str, account_id: int = 0) -> None:
+        e2e = getattr(self.core, "e2e", None)
+        if e2e is not None and hasattr(e2e, "record_error"):
+            ctx = "%s %s" % (op, target) if target else op
+            e2e.record_error("pq", ctx, detail, account_id=account_id)
 
     @property
     def available(self) -> bool:
@@ -141,6 +149,8 @@ class PqService(GObject.Object):
             self._bundle_cache.pop(k, None)
         for k in [k for k in self._undecided_counts if k[0] == account_id]:
             self._undecided_counts.pop(k, None)
+        for k in [k for k in self._heal_cooldowns if k[0] == account_id]:
+            self._heal_cooldowns.pop(k, None)
         for k in [k for k in self._reviewing if k[0] == account_id]:
             rt = self._reviewing.pop(k, None)
             if rt is not None:
@@ -163,6 +173,7 @@ class PqService(GObject.Object):
         self._locks.clear()
         self._history_syncing.clear()
         self._undecided_counts.clear()
+        self._heal_cooldowns.clear()
 
     async def on_online(self, session, resumed: bool) -> None:
         if not self.available:
@@ -256,7 +267,8 @@ class PqService(GObject.Object):
             self.core.e2e.refresh(chat)
         return identity
 
-    async def _publish_own(self, session, bundle: dict[str, Any], label: str, force_bundle: bool = True) -> None:
+    async def _publish_own(self, session, bundle: dict[str, Any], label: str,
+                           force_bundle: bool = True, force_devices: bool = False) -> None:
         dev_id = int(bundle["device_id"])
         if force_bundle:
             bundle_el = pq_stanzas.build_bundle(bundle)
@@ -268,7 +280,7 @@ class PqService(GObject.Object):
                 {**OPEN, "pubsub#max_items": "1"},
             )
         listed = await self._download_device_list(session, session.jid)
-        if listed.get(dev_id) != label:
+        if force_devices or listed.get(dev_id) != label:
             listed[dev_id] = label
             await Pep.publish(
                 session,
@@ -572,6 +584,133 @@ class PqService(GObject.Object):
                 await Pep.delete_node(session, pq_stanzas.NS_PQ_BUNDLES + str(old_id))
         await self.ensure_ready(session, publish=session.online)
 
+    async def repair(self, session) -> str:
+        """Repair Ward PQ while preserving this device's identity key, device ID, and verified fingerprints.
+
+        Rotates SPK/PQSPK, refills OPKs/PQOPKs to DEFAULT_OPKS/DEFAULT_PQOPKS, clears stored peer PQ
+        sessions so peers cleanly re-handshake via PQXDH, and republishes the fresh bundle and device
+        list to PEP.
+        """
+        if not self.available:
+            raise ffi.LoadError(ffi.load_error() or "libward_pq is not available")
+        await self.ensure_ready(session, publish=False)
+        acc = session.account
+        aid = acc.id
+        storage = self._storage(aid)
+        now_s = int(time.time())
+
+        async with self._lock(aid):
+            identity = self._identities[aid]
+            rot = await aio.run_in_thread(
+                ffi.rotate_prekeys,
+                identity, acc.jid,
+                DEFAULT_OPKS, DEFAULT_OPKS, DEFAULT_PQOPKS, DEFAULT_PQOPKS,
+                True, True,
+            )
+            identity = rot["identity_state"]
+            bundle = rot["bundle"]
+            await storage.save_identity(identity)
+            await storage.put("last_spk_rotation", now_s)
+            self._identities[aid] = identity
+            self._own_bundles[aid] = bundle
+            cleared = await storage.clear_sessions()
+            for k in [k for k in self._bundle_cache if k[0] == aid]:
+                self._bundle_cache.pop(k, None)
+            for k in [k for k in self._heal_cooldowns if k[0] == aid]:
+                self._heal_cooldowns.pop(k, None)
+            own_label = str(await storage.get("own_label", "Ward") or "Ward")
+
+        dev_id = int(bundle["device_id"])
+        opk_count = len(bundle.get("opks") or ())
+        pqopk_count = len(bundle.get("pqopks") or ())
+        published = False
+        if session.online:
+            await self._publish_own(session, bundle, own_label, force_bundle=True, force_devices=True)
+            published = True
+            with contextlib.suppress(Exception):
+                await self.refresh_devices(session, acc.jid, force=True)
+
+        log.info(
+            "Ward PQ repaired for %s (device %d): cleared %d session(s), %d OPKs, %d PQOPKs, published=%s",
+            acc.jid, dev_id, cleared, opk_count, pqopk_count, published,
+        )
+        if published:
+            return _(
+                "Ward PQ repaired (device %(dev)d): rotated prekeys (%(opks)d OPKs, %(pqopks)d PQOPKs), "
+                "cleared %(sessions)d session(s), and republished to PEP."
+            ) % {"dev": dev_id, "opks": opk_count, "pqopks": pqopk_count, "sessions": cleared}
+        return _(
+            "Ward PQ repaired locally (device %(dev)d): rotated prekeys (%(opks)d OPKs, %(pqopks)d PQOPKs), "
+            "cleared %(sessions)d session(s). Reconnect to republish to PEP."
+        ) % {"dev": dev_id, "opks": opk_count, "pqopks": pqopk_count, "sessions": cleared}
+
+    async def diagnostics(self, session) -> dict[str, Any]:
+        """Collect Ward PQ health metrics including a live PEP check."""
+        info: dict[str, Any] = {
+            "available": self.available,
+            "ready": False,
+            "device_id": None,
+            "fingerprint": "",
+            "opk_count": 0,
+            "pqopk_count": 0,
+            "session_count": 0,
+            "last_spk_rotation": 0,
+            "last_spk_rotation_age_s": None,
+            "pep_checked": False,
+            "pep_listed": False,
+            "pep_device_count": 0,
+            "pep_bundle_present": False,
+            "pep_error": "",
+        }
+        if not self.available:
+            return info
+        acc = session.account
+        try:
+            await self.ensure_ready(session, publish=False)
+        except Exception as e:
+            info["pep_error"] = str(e)
+            return info
+
+        info["ready"] = self.ready(session)
+        storage = self._storage(acc.id)
+        async with self._lock(acc.id):
+            identity = self._identities.get(acc.id)
+            if identity is not None:
+                bundle = await aio.run_in_thread(ffi.export_bundle, identity, acc.jid)
+                self._own_bundles[acc.id] = bundle
+            else:
+                bundle = self._own_bundles.get(acc.id)
+        if bundle is not None:
+            info["device_id"] = int(bundle["device_id"])
+            info["fingerprint"] = str(bundle.get("fingerprint") or "")
+            info["opk_count"] = len(bundle.get("opks") or ())
+            info["pqopk_count"] = len(bundle.get("pqopks") or ())
+        info["session_count"] = await storage.count_sessions()
+        last_rot = int(await storage.get("last_spk_rotation", 0) or 0)
+        info["last_spk_rotation"] = last_rot
+        if last_rot > 0:
+            info["last_spk_rotation_age_s"] = max(0, int(time.time()) - last_rot)
+
+        if session.online and info["device_id"] is not None:
+            info["pep_checked"] = True
+            try:
+                listed = await self._download_device_list(session, session.jid)
+                info["pep_device_count"] = len(listed)
+                info["pep_listed"] = info["device_id"] in listed
+            except Exception as e:
+                info["pep_error"] = str(e)
+            try:
+                items = await Pep.get_items(
+                    session, util.bare(session.jid),
+                    pq_stanzas.NS_PQ_BUNDLES + str(info["device_id"]),
+                    max_items=1,
+                )
+                info["pep_bundle_present"] = bool(items and len(items[0]) > 0)
+            except Exception as e:
+                if not info["pep_error"]:
+                    info["pep_error"] = str(e)
+        return info
+
     async def verification_uri(self, session) -> str:
         from ..uri import build_xmpp
 
@@ -804,11 +943,16 @@ class PqService(GObject.Object):
                 final_targets.append({"jid": util.bare(jid), "device_id": dev_id})
 
             if not final_targets:
+                self._record_error("encrypt", ",".join(j for j, _ in targets), "no valid prekey bundles", aid)
                 raise EncryptionBlocked(_("Could not fetch valid Ward PQ prekey bundles for recipients"))
 
-            res = await aio.run_in_thread(
-                ffi.encrypt, identity, sessions_map, own_jid, plaintext_b64, final_targets
-            )
+            try:
+                res = await aio.run_in_thread(
+                    ffi.encrypt, identity, sessions_map, own_jid, plaintext_b64, final_targets
+                )
+            except Exception as e:
+                self._record_error("encrypt", ",".join(t["jid"] for t in final_targets), str(e), aid)
+                raise
             await storage.save_encrypted_state(res.get("updated_sessions") or {})
             return res, own_id
 
@@ -884,6 +1028,7 @@ class PqService(GObject.Object):
             return
 
         need_rotate = False
+        decrypt_failed = False
         async with self._lock(acc.id):
             identity = self._identities[acc.id]
             sess_state = await storage.load_session(sender, parsed.sid)
@@ -900,19 +1045,25 @@ class PqService(GObject.Object):
                     parsed.payload_b64,
                 )
             except Exception as e:
-                log.info("Ward PQ decryption failed: %s", e)
+                log.info("Ward PQ decryption failed from %s/%d: %s", sender, parsed.sid, e)
+                self._record_error("decrypt", "%s/%d" % (sender, parsed.sid), str(e), acc.id)
                 inc.decrypt_error = _("Could not decrypt this message (%s)") % e
-                return
+                decrypt_failed = True
 
-            new_identity = res["identity_state"]
-            new_session = res["session_state"]
-            self._identities[acc.id] = new_identity
-            await storage.save_encrypted_state(
-                {"%s:%d" % (sender, parsed.sid): new_session},
-                identity_state=new_identity,
-            )
-            if res.get("consumed_opk_id") is not None or res.get("consumed_pqopk_id") is not None:
-                need_rotate = True
+            if not decrypt_failed:
+                new_identity = res["identity_state"]
+                new_session = res["session_state"]
+                self._identities[acc.id] = new_identity
+                await storage.save_encrypted_state(
+                    {"%s:%d" % (sender, parsed.sid): new_session},
+                    identity_state=new_identity,
+                )
+                if res.get("consumed_opk_id") is not None or res.get("consumed_pqopk_id") is not None:
+                    need_rotate = True
+
+        if decrypt_failed:
+            self._maybe_schedule_self_heal(session, sender, parsed.sid, own_id, inc)
+            return
 
         sender_fp = str(res.get("sender_fingerprint") or "")
         await storage.upsert_device(
@@ -949,9 +1100,46 @@ class PqService(GObject.Object):
         try:
             content, _stamp = sce.parse(plaintext, sender, expect_to)
         except sce.EnvelopeError as e:
+            self._record_error("decrypt-sce", "%s/%d" % (sender, parsed.sid), str(e), acc.id)
             inc.decrypt_error = _("Rejected an encrypted message: %s") % e
             return
         self._apply_content(inc, inner, content)
+
+    def _maybe_schedule_self_heal(self, session, sender: str, sender_sid: int, own_id: int, inc: Incoming) -> None:
+        """Schedule a rate-limited PQ session self-heal on live decrypt failure."""
+        aid = session.account.id
+        if inc.mode != "live" or aid in self._history_syncing or not session.online:
+            return
+        if sender == session.account.jid and sender_sid == own_id:
+            return
+        bare = util.bare(sender)
+        key = (aid, bare, int(sender_sid))
+        now = time.monotonic()
+        last = self._heal_cooldowns.get(key)
+        if last is not None and (now - last) < SELF_HEAL_COOLDOWN_S:
+            log.debug("Ward PQ self-heal skipped for %s/%d (cooldown active)", bare, sender_sid)
+            return
+        self._heal_cooldowns[key] = now
+        aio.spawn(self._self_heal_session(session, bare, int(sender_sid)))
+
+    async def _self_heal_session(self, session, sender: str, sender_sid: int) -> None:
+        """Drop a broken PQ session, force-refresh the peer's bundle, and send an empty key-exchange."""
+        aid = session.account.id
+        storage = self._storage(aid)
+        log.warning("Ward PQ self-heal: resetting session and sending empty key-exchange to %s/%d", sender, sender_sid)
+        try:
+            async with self._lock(aid):
+                await storage.delete_session(sender, sender_sid)
+                self._bundle_cache.pop((aid, sender, sender_sid), None)
+            bundle = await self.fetch_bundle(session, sender, sender_sid, force=True)
+            if bundle is None:
+                log.info("Ward PQ self-heal: no valid bundle found for %s/%d", sender, sender_sid)
+                return
+            await self.send_key_exchange(session, sender, sender_sid)
+            log.info("Ward PQ self-heal: sent empty key-exchange to %s/%d", sender, sender_sid)
+        except Exception as e:
+            log.info("Ward PQ self-heal failed for %s/%d: %s", sender, sender_sid, e)
+            self._record_error("self-heal", "%s/%d" % (sender, sender_sid), str(e), aid)
 
     async def _maybe_refill_prekeys(self, session) -> None:
         aid = session.account.id

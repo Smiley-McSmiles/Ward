@@ -71,6 +71,7 @@ BUNDLES2 = "urn:xmpp:omemo:2:bundles"
 DEVICES1 = "eu.siacs.conversations.axolotl.devicelist"
 FALLBACK = "This message is encrypted with OMEMO. Your app does not support it, or this device was not added."
 OPEN = {"pubsub#access_model": "open", "pubsub#persist_items": "true"}
+SELF_HEAL_COOLDOWN_S = 300.0
 
 _encrypting: contextvars.ContextVar[bool] = contextvars.ContextVar("ward_omemo_encrypting", default=False)
 
@@ -199,9 +200,17 @@ class OmemoService(GObject.Object):
         self._devices: dict[tuple[int, str], frozenset] = {}
         self._reviewing: dict[tuple[int, str], asyncio.Task] = {}
         self._reflections: dict[str, list[ET.Element]] = {}
+        self._history_syncing: set[int] = set()
+        self._heal_cooldowns: dict[tuple[int, str, int], float] = {}
         core.pep.register(DEVICES2, lambda s, f, i, r: self._on_device_list(s, f, i, NS2))
         if HAVE_OLDMEMO:
             core.pep.register(DEVICES1, lambda s, f, i, r: self._on_device_list(s, f, i, NS1))
+
+    def _record_error(self, op: str, target: str, detail: str, account_id: int = 0) -> None:
+        e2e = getattr(self.core, "e2e", None)
+        if e2e is not None and hasattr(e2e, "record_error"):
+            ctx = "%s %s" % (op, target) if target else op
+            e2e.record_error("omemo", ctx, detail, account_id=account_id)
 
     @property
     def legacy_enabled(self) -> bool:
@@ -244,6 +253,9 @@ class OmemoService(GObject.Object):
         self.managers.pop(account_id, None)
         self._refreshed.pop(account_id, None)
         self._namespaces.pop(account_id, None)
+        self._history_syncing.discard(account_id)
+        for k in [k for k in self._heal_cooldowns if k[0] == account_id]:
+            self._heal_cooldowns.pop(k, None)
         for k in [k for k in self._devices if k[0] == account_id]:
             self._devices.pop(k, None)
         for k in [k for k in self._reviewing if k[0] == account_id]:
@@ -263,6 +275,8 @@ class OmemoService(GObject.Object):
         self._namespaces.clear()
         self._devices.clear()
         self._reflections.clear()
+        self._history_syncing.clear()
+        self._heal_cooldowns.clear()
 
     async def on_online(self, session, resumed: bool) -> None:
         if resumed and self.ready(session):
@@ -312,6 +326,7 @@ class OmemoService(GObject.Object):
         with contextlib.suppress(Exception):
             await m.after_history_sync()
         m._ward_storage = storage   # type: ignore[attr-defined]
+        m._ward_backends = {b.namespace: b for b in backends}   # type: ignore[attr-defined]
         self._namespaces[acc.id] = [b.namespace for b in backends]
         self.managers[acc.id] = m
         acc.omemo_ready = True
@@ -321,6 +336,10 @@ class OmemoService(GObject.Object):
         return m
 
     def history_sync(self, session, started: bool) -> None:
+        if started:
+            self._history_syncing.add(session.account.id)
+        else:
+            self._history_syncing.discard(session.account.id)
         m = self.managers.get(session.account.id)
         if m is None:
             return
@@ -329,6 +348,56 @@ class OmemoService(GObject.Object):
                 m.before_history_sync()
         else:
             aio.spawn(m.after_history_sync())
+
+    async def diagnostics(self, session) -> dict[str, Any]:
+        """Collect OMEMO health metrics including a live PEP device list check."""
+        info: dict[str, Any] = {
+            "available": self.available,
+            "ready": self.ready(session),
+            "legacy_enabled": self.legacy_enabled,
+            "device_id": None,
+            "session_count": 0,
+            "pep_checked": False,
+            "pep_omemo2_listed": False,
+            "pep_omemo2_count": 0,
+            "pep_legacy_listed": False,
+            "pep_legacy_count": 0,
+            "pep_error": "",
+        }
+        acc = session.account
+        m = self.managers.get(acc.id)
+        if m is None and session.online:
+            with contextlib.suppress(Exception):
+                m = await self.manager(session)
+        info["ready"] = m is not None
+        if m is not None:
+            with contextlib.suppress(Exception):
+                own = (await m.get_own_device_information())[0]
+                info["device_id"] = int(own.device_id)
+        with contextlib.suppress(Exception):
+            cnt = await self.core.db.scalar(
+                "SELECT COUNT(*) FROM omemo_store WHERE account_id = ? AND key LIKE '%/double_ratchet'",
+                (acc.id,),
+            )
+            info["session_count"] = int(cnt or 0)
+        if session.online and m is not None and info["device_id"] is not None:
+            info["pep_checked"] = True
+            cls = type(m)
+            try:
+                lst2 = dict(await cls._download_device_list(NS2, session.jid))
+                info["pep_omemo2_count"] = len(lst2)
+                info["pep_omemo2_listed"] = info["device_id"] in lst2
+            except Exception as e:
+                info["pep_error"] = str(e)
+            if self.legacy_enabled:
+                try:
+                    lst1 = dict(await cls._download_device_list(NS1, session.jid))
+                    info["pep_legacy_count"] = len(lst1)
+                    info["pep_legacy_listed"] = info["device_id"] in lst1
+                except Exception as e:
+                    if not info["pep_error"]:
+                        info["pep_error"] = str(e)
+        return info
 
     # ================================================================== devices and trust
     async def _on_device_list(self, session, frm: str, items, namespace: str) -> None:
@@ -944,6 +1013,7 @@ class OmemoService(GObject.Object):
             # a malformed bundle or identity key from the other side must not take the send path down with a
             # traceback: say what happened instead
             log.warning("OMEMO encryption failed: %s", e)
+            self._record_error("encrypt", chat.jid, str(e), acc.id)
             raise EncryptionBlocked(_("OMEMO encryption failed: %s") % e) from None
         finally:
             _encrypting.reset(token)
@@ -1069,12 +1139,15 @@ class OmemoService(GObject.Object):
             inc.decrypt_error = _("Sent from a device you distrusted; not shown")
             return
         except SenderNotFound:
+            self._record_error("decrypt", sender, "SenderNotFound", acc.id)
             inc.decrypt_error = _("Could not decrypt: the sender's OMEMO device is not in its published "
                                   "device list. Ask them to send the message again.")
             return
         except Exception as e:
-            log.info("OMEMO decryption failed: %s", e)
+            log.info("OMEMO decryption failed from %s: %s", sender, e)
+            self._record_error("decrypt", sender, "%s: %s" % (type(e).__name__, e), acc.id)
             inc.decrypt_error = _("Could not decrypt this message (%s)") % type(e).__name__
+            self._maybe_schedule_self_heal(session, m, pm, sender, inc)
             return
         inc.sender_device = device.device_id
         inc.trust = trust.UI.get(device.trust_level_name, "undecided")
@@ -1095,6 +1168,7 @@ class OmemoService(GObject.Object):
             try:
                 content, _stamp = sce.parse(plaintext, sender, expect_to)
             except sce.EnvelopeError as e:
+                self._record_error("decrypt-sce", sender, str(e), acc.id)
                 inc.decrypt_error = _("Rejected an encrypted message: %s") % e
                 return
             self._apply_content(inc, inner, content, True)
@@ -1102,6 +1176,76 @@ class OmemoService(GObject.Object):
             body = ET.Element("{%s}body" % stanzas.NS_CLIENT)
             body.text = plaintext.decode("utf-8", "replace")
             self._apply_content(inc, inner, [body], False)
+
+    @staticmethod
+    def _extract_sender_sid(pm: stanzas.ParsedMessage) -> tuple[str, int]:
+        """Return (namespace, sender_device_id) from an incoming OMEMO element, or ('', 0)."""
+        if pm.omemo2 is not None:
+            header = pm.omemo2.find("{%s}header" % NS2)
+            ns = NS2
+        elif pm.omemo is not None:
+            header = pm.omemo.find("{%s}header" % NS1)
+            ns = NS1
+        else:
+            return "", 0
+        raw = (header.get("sid") or "").strip() if header is not None else ""
+        return (ns, int(raw)) if raw.isdigit() else (ns, 0)
+
+    def _maybe_schedule_self_heal(self, session, m, pm: stanzas.ParsedMessage, sender: str, inc: Incoming) -> None:
+        """Schedule a rate-limited OMEMO empty key-exchange self-heal on live decrypt failure."""
+        aid = session.account.id
+        if inc.mode != "live" or aid in self._history_syncing or not session.online:
+            return
+        ns, sid = self._extract_sender_sid(pm)
+        if not ns or sid <= 0:
+            return
+        bare = util.bare(sender)
+        key = (aid, bare, sid)
+        now = time.monotonic()
+        last = self._heal_cooldowns.get(key)
+        if last is not None and (now - last) < SELF_HEAL_COOLDOWN_S:
+            log.debug("OMEMO self-heal skipped for %s/%d (cooldown active)", bare, sid)
+            return
+        self._heal_cooldowns[key] = now
+        aio.spawn(self._self_heal_session(session, m, bare, sid, ns))
+
+    async def _self_heal_session(self, session, m, sender: str, sid: int, ns: str) -> None:
+        """Send a silent empty OMEMO key-exchange message to recover a broken session."""
+        aid = session.account.id
+        try:
+            own = (await m.get_own_device_information())[0]
+            if sender == session.account.jid and sid == int(own.device_id):
+                return
+        except Exception:
+            pass
+        log.warning("OMEMO self-heal: sending empty key-exchange to %s/%d (%s)", sender, sid, ns)
+        try:
+            with contextlib.suppress(Exception):
+                await self.refresh(session, sender, force=True)
+            if hasattr(m, "replace_session"):
+                await m.replace_session(ns, sender, sid)
+                log.info("OMEMO self-heal: replaced session for %s/%d (%s)", sender, sid, ns)
+                return
+            if hasattr(m, "encrypt_empty"):
+                msg = await m.encrypt_empty(ns, sender, sid)
+                if msg is not None:
+                    await type(m)._send_message(msg, sender)
+                    log.info("OMEMO self-heal: sent empty key-exchange to %s/%d (%s)", sender, sid, ns)
+                    return
+            backend = getattr(m, "_ward_backends", {}).get(ns)
+            if backend is not None:
+                if hasattr(backend, "delete_session"):
+                    with contextlib.suppress(Exception):
+                        await backend.delete_session(sender, sid)
+                if hasattr(backend, "encrypt_empty"):
+                    bundle = await type(m)._download_bundle(ns, sender, sid)
+                    msg = await backend.encrypt_empty(bundle)
+                    if msg is not None:
+                        await type(m)._send_message(msg, sender)
+                        log.info("OMEMO self-heal: sent backend empty key-exchange to %s/%d (%s)", sender, sid, ns)
+        except Exception as e:
+            log.info("OMEMO self-heal failed for %s/%d: %s", sender, sid, e)
+            self._record_error("self-heal", "%s/%d" % (sender, sid), str(e), aid)
 
     @staticmethod
     def _omemo_is_key_exchange(pm: stanzas.ParsedMessage) -> bool:

@@ -878,6 +878,259 @@ class TestPqDefaultsCascadeAndWarnings(unittest.IsolatedAsyncioTestCase):
         finally:
             await core.shutdown()
 
+    async def test_pq_repair_preserves_identity_clears_sessions_and_republishes(self):
+        await self.core.pq.on_online(self.sess_a, False)
+        dev_a, fp_a = await self.core.pq.own_fingerprint(self.sess_a)
+
+        # Add a verified peer device and an active peer session
+        st = PqStorage(self.db, self.acc_a.id)
+        await st.upsert_device("bob@example.org", 202, fingerprint="b" * 64, trust=VERIFIED, active=True)
+        await st.save_session("bob@example.org", 202, {"peer": "bob@example.org", "step": 5})
+        self.assertEqual(await st.count_sessions(), 1)
+
+        # Simulate missing PEP device list and bundle before repair
+        self.pep_store.pop(("alice@example.org", pq_stanzas.NS_PQ_DEVICES), None)
+        self.pep_store.pop(("alice@example.org", pq_stanzas.NS_PQ_BUNDLES + str(dev_a)), None)
+
+        rot_calls: list[tuple] = []
+        orig_rot = ffi.rotate_prekeys.side_effect
+
+        def spy_rot(*args, **kwargs):
+            rot_calls.append((args, kwargs))
+            return orig_rot(*args, **kwargs)
+
+        with mock.patch.object(ffi, "rotate_prekeys", side_effect=spy_rot):
+            summary = await self.core.pq.repair(self.sess_a)
+
+        self.assertIn(str(dev_a), summary)
+        # Identity and device ID preserved
+        dev_after, fp_after = await self.core.pq.own_fingerprint(self.sess_a)
+        self.assertEqual(dev_after, dev_a)
+        self.assertEqual(fp_after, fp_a)
+        # Verified peer fingerprint preserved
+        bob_dev = await st.get_device("bob@example.org", 202)
+        self.assertIsNotNone(bob_dev)
+        self.assertEqual(bob_dev["trust"], VERIFIED)
+        self.assertEqual(bob_dev["fingerprint"], "b" * 64)
+        # Peer PQ sessions cleared
+        self.assertEqual(await st.count_sessions(), 0)
+        # SPK/PQSPK rotated and OPKs/PQOPKs refilled to DEFAULT_OPKS / DEFAULT_PQOPKS
+        self.assertEqual(len(rot_calls), 1)
+        args = rot_calls[0][0]
+        self.assertEqual(args[2:8], (100, 100, 100, 100, True, True))
+        # Fresh bundle and device list republished to PEP
+        self.assertIn(("alice@example.org", pq_stanzas.NS_PQ_DEVICES), self.pep_store)
+        self.assertIn(("alice@example.org", pq_stanzas.NS_PQ_BUNDLES + str(dev_a)), self.pep_store)
+
+    async def test_pq_diagnostics_and_e2e_report(self):
+        await self.core.pq.on_online(self.sess_a, False)
+        dev_a, _ = await self.core.pq.own_fingerprint(self.sess_a)
+        st = PqStorage(self.db, self.acc_a.id)
+        await st.save_session("bob@example.org", 202, {"peer": "bob@example.org", "step": 2})
+
+        diag = await self.core.pq.diagnostics(self.sess_a)
+        self.assertTrue(diag["available"])
+        self.assertTrue(diag["ready"])
+        self.assertEqual(diag["device_id"], dev_a)
+        self.assertEqual(diag["opk_count"], 2)
+        self.assertEqual(diag["pqopk_count"], 2)
+        self.assertEqual(diag["session_count"], 1)
+        self.assertIsNotNone(diag["last_spk_rotation_age_s"])
+        self.assertTrue(diag["pep_checked"])
+        self.assertTrue(diag["pep_listed"])
+        self.assertTrue(diag["pep_bundle_present"])
+
+        # Removing own device from PEP is detected by live PEP check
+        self.pep_store.pop(("alice@example.org", pq_stanzas.NS_PQ_DEVICES), None)
+        diag2 = await self.core.pq.diagnostics(self.sess_a)
+        self.assertFalse(diag2["pep_listed"])
+
+        # Error ring buffer caps at MAX_RECENT_ERRORS (20) and appears in diagnostics_report()
+        for i in range(25):
+            self.core.e2e.record_error("pq", "bob@example.org/202", "err-%d" % i, account_id=self.acc_a.id)
+        errs = self.core.e2e.recent_errors(self.acc_a.id)
+        self.assertEqual(len(errs), 20)
+        self.assertEqual(errs[0]["detail"], "err-5")
+        self.assertEqual(errs[-1]["detail"], "err-24")
+
+        report = await self.core.e2e.diagnostics_report(self.sess_a)
+        self.assertIn("Ward Encryption Diagnostics", report)
+        self.assertIn("alice@example.org", report)
+        self.assertIn("NO (missing!)", report)
+        self.assertIn("err-24", report)
+
+    async def test_pq_self_heal_rate_limited_and_skips_history_sync(self):
+        import asyncio
+
+        await self.core.pq.on_online(self.sess_a, False)
+        dev_a, _ = await self.core.pq.own_fingerprint(self.sess_a)
+
+        # Publish Bob's bundle so self-heal can force-refresh and send key-exchange
+        bob_sid = 777
+        self.pep_store[("bob@example.org", pq_stanzas.NS_PQ_DEVICES)] = pq_stanzas.build_device_list({bob_sid: "Bob"})
+        self.pep_store[("bob@example.org", pq_stanzas.NS_PQ_BUNDLES + str(bob_sid))] = pq_stanzas.build_bundle(
+            _sample_bundle(bob_sid)
+        )
+        st = PqStorage(self.db, self.acc_a.id)
+        await st.upsert_device("bob@example.org", bob_sid, fingerprint=_fake_fp("bob@example.org:%d" % bob_sid),
+                               trust=TRUSTED, active=True)
+        await st.save_session("bob@example.org", bob_sid, {"peer": "bob@example.org", "step": 9})
+
+        def _make_bad_msg(mid: str) -> ET.Element:
+            msg = ET.Element("{jabber:client}message", {
+                "type": "chat", "from": "bob@example.org/phone", "to": "alice@example.org", "id": mid,
+            })
+            enc = pq_stanzas.build_encrypted(
+                bob_sid,
+                [{"jid": "alice@example.org", "device_id": dev_a, "kex": "dr", "envelope_b64": _b64(b"corrupt")}],
+                _b64(b"ciphertext"),
+            )
+            msg.append(enc)
+            return msg
+
+        with mock.patch.object(ffi, "decrypt", side_effect=ffi.FfiError("ratchet desync")):
+            # 1. History sync (mode='catchup' or history_sync active) must NOT self-heal
+            self.core.pq.history_sync(self.sess_a, True)
+            el_hist = _make_bad_msg("m_hist")
+            inc_hist = Incoming(core_stanzas.parse(el_hist), outgoing=False, peer="bob@example.org", when=1000,
+                                mode="live")
+            await self.core.pq.decrypt(self.sess_a, el_hist, inc_hist)
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(self.sess_a.sent), 0)
+            self.assertIsNotNone(await st.load_session("bob@example.org", bob_sid))
+            self.core.pq.history_sync(self.sess_a, False)
+
+            el_catchup = _make_bad_msg("m_catchup")
+            inc_catchup = Incoming(core_stanzas.parse(el_catchup), outgoing=False, peer="bob@example.org", when=1001,
+                                   mode="catchup")
+            await self.core.pq.decrypt(self.sess_a, el_catchup, inc_catchup)
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(self.sess_a.sent), 0)
+
+            # 2. Live decrypt failure drops broken session, force-refreshes bundle, sends empty key-exchange
+            el_live = _make_bad_msg("m_live1")
+            inc_live = Incoming(core_stanzas.parse(el_live), outgoing=False, peer="bob@example.org", when=2000,
+                                mode="live")
+            await self.core.pq.decrypt(self.sess_a, el_live, inc_live)
+            await asyncio.sleep(0.05)
+            self.assertIn("ratchet desync", inc_live.decrypt_error)
+            self.assertEqual(len(self.sess_a.sent), 1)
+            kex_pm = core_stanzas.parse(self.sess_a.sent[0])
+            self.assertIsNotNone(kex_pm.pq)
+            self.assertTrue(pq_stanzas.is_key_exchange(kex_pm.pq))
+            # New session established by send_key_exchange (step=1, not old step=9)
+            healed_sess = await st.load_session("bob@example.org", bob_sid)
+            self.assertIsNotNone(healed_sess)
+            self.assertEqual(healed_sess["step"], 1)
+
+            # 3. Second live decrypt failure within 5-min cooldown must NOT send another key-exchange
+            el_live2 = _make_bad_msg("m_live2")
+            inc_live2 = Incoming(core_stanzas.parse(el_live2), outgoing=False, peer="bob@example.org", when=2005,
+                                 mode="live")
+            await self.core.pq.decrypt(self.sess_a, el_live2, inc_live2)
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(self.sess_a.sent), 1)
+
+            # 4. Error was recorded in E2E error ring buffer
+            errs = self.core.e2e.recent_errors(self.acc_a.id)
+            self.assertTrue(any("ratchet desync" in e["detail"] for e in errs))
+
+    async def test_omemo_diagnostics_and_rate_limited_self_heal(self):
+        import asyncio
+        import types
+
+        stubs: dict = {}
+        if not deps.omemo_available():
+            omemo_mod = types.ModuleType("omemo")
+            omemo_sm = types.ModuleType("omemo.session_manager")
+            for name in ("MessageNotForUs", "NoEligibleDevices", "SenderDistrusted",
+                         "SenderNotFound", "SessionManager", "StillUndecided", "TrustDecisionFailed"):
+                setattr(omemo_sm, name, type(name, (Exception,), {}))
+            omemo_types = types.ModuleType("omemo.types")
+            omemo_types.TrustLevel = object
+            omemo_storage = types.ModuleType("omemo.storage")
+            for name in ("Just", "Maybe", "Nothing", "Storage"):
+                setattr(omemo_storage, name, type(name, (), {}))
+            twomemo_mod = types.ModuleType("twomemo")
+            twomemo_mod.twomemo = SimpleNamespace(NAMESPACE="urn:xmpp:omemo:2")
+            oldmemo_mod = types.ModuleType("oldmemo")
+            oldmemo_mod.oldmemo = SimpleNamespace(NAMESPACE="eu.siacs.conversations.axolotl")
+            stubs = {
+                "omemo": omemo_mod,
+                "omemo.session_manager": omemo_sm,
+                "omemo.types": omemo_types,
+                "omemo.storage": omemo_storage,
+                "twomemo": twomemo_mod,
+                "oldmemo": oldmemo_mod,
+            }
+
+        with mock.patch.dict(sys.modules, stubs):
+            from ward.core.omemo.service import NS2, OmemoService
+
+            replaced: list[tuple] = []
+
+            class _FakeMgr:
+                @staticmethod
+                async def _download_device_list(ns, jid):
+                    return {555: "Ward"} if ns == NS2 else {}
+
+                async def get_own_device_information(self):
+                    return (SimpleNamespace(device_id=555), [])
+
+                async def replace_session(self, ns, bare_jid, device_id):
+                    replaced.append((ns, bare_jid, device_id))
+
+            omemo = OmemoService.__new__(OmemoService)
+            omemo.core = self.core
+            omemo.available = True
+            omemo.managers = {self.acc_a.id: _FakeMgr()}
+            omemo._devices = {}
+            omemo._history_syncing = set()
+            omemo._heal_cooldowns = {}
+            omemo._refreshed = {}
+            omemo._namespaces = {self.acc_a.id: [NS2]}
+
+            await self.db.execute(
+                "INSERT INTO omemo_store (account_id, key, value) VALUES (?, ?, ?)",
+                (self.acc_a.id, "/urn:xmpp:omemo:2/bob@example.org/99/double_ratchet", "{}"),
+            )
+
+            diag = await omemo.diagnostics(self.sess_a)
+            self.assertTrue(diag["available"])
+            self.assertTrue(diag["ready"])
+            self.assertEqual(diag["device_id"], 555)
+            self.assertEqual(diag["session_count"], 1)
+            self.assertTrue(diag["pep_checked"])
+            self.assertTrue(diag["pep_omemo2_listed"])
+
+            # Simulate live OMEMO 2 decrypt failure -> triggers rate-limited self-heal once
+            msg = ET.Element("{jabber:client}message", {
+                "type": "chat", "from": "bob@example.org/phone", "to": "alice@example.org", "id": "om1",
+            })
+            enc = ET.SubElement(msg, "{%s}encrypted" % NS2)
+            ET.SubElement(enc, "{%s}header" % NS2, {"sid": "99"})
+            pm = core_stanzas.parse(msg)
+            inc = Incoming(pm, outgoing=False, peer="bob@example.org", when=1000, mode="live")
+
+            with mock.patch.object(omemo, "refresh", new=mock.AsyncMock()):
+                omemo._maybe_schedule_self_heal(self.sess_a, omemo.managers[self.acc_a.id], pm, "bob@example.org", inc)
+                await asyncio.sleep(0.05)
+                self.assertEqual(replaced, [(NS2, "bob@example.org", 99)])
+
+                # Second call within cooldown is skipped
+                omemo._maybe_schedule_self_heal(self.sess_a, omemo.managers[self.acc_a.id], pm, "bob@example.org", inc)
+                await asyncio.sleep(0.05)
+                self.assertEqual(len(replaced), 1)
+
+                # History sync mode is skipped even for a new sender device
+                inc_hist = Incoming(pm, outgoing=False, peer="bob@example.org", when=1001, mode="catchup")
+                omemo._heal_cooldowns.clear()
+                omemo._maybe_schedule_self_heal(
+                    self.sess_a, omemo.managers[self.acc_a.id], pm, "bob@example.org", inc_hist
+                )
+                await asyncio.sleep(0.05)
+                self.assertEqual(len(replaced), 1)
+
 
 @unittest.skipUnless(ffi.available(), "libward_pq shared library not built yet")
 class TestPqLiveFfi(unittest.TestCase):
