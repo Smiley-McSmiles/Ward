@@ -19,8 +19,8 @@ def render_help(*, is_admin: bool, current: str, cards: list[Card], default: Car
     if is_admin:
         rows += [
             ("`thinking [mode]`", "List or set the thinking mode"),
-            ("`harness [name|list]`", "List or switch harness (%s)" % ", ".join("`%s`" % h for h in harnesses)),
-            ("`provider [name|list]`", "List or switch provider (e.g. `openrouter`, `venice`, `opencode`, `ollama`)"),
+            ("`harness [name / list]`", "List or switch harness (%s)" % ", ".join("`%s`" % h for h in harnesses)),
+            ("`provider [name / list]`", "List or switch provider (e.g. `openrouter`, `venice`, `opencode`, `ollama`)"),
             ("`invite <jid> [room]`", "Send a contact or room invite"),
             ("`join <room>`", "Join a room"),
             ("`pending`", "List requests waiting for a decision"),
