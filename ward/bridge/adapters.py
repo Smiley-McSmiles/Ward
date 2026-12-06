@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import re
+import signal
 import urllib.request
 import uuid
 from dataclasses import dataclass
@@ -41,7 +43,7 @@ def chat_workdir(base_workdir: str, account_jid: str, chat_jid: str, harness_wor
 
 def build_prompt(chat_id: int, sender_jid: str, body: str, attachments: list[dict[str, Any]],
                  sock_path: str, role: str = "admin", thinking: str = "", workdir: str = "",
-                 card_name: str = "", persona: str = "") -> str:
+                 card_name: str = "", persona: str = "", interrupted_prev: bool = False) -> str:
     lines = [
         "[Ward XMPP Bridge]",
         "chat_id: %d" % chat_id,
@@ -80,6 +82,11 @@ def build_prompt(chat_id: int, sender_jid: str, body: str, attachments: list[dic
     if persona:
         lines.append("[Active model card: %s]" % (card_name or "persona"))
         lines.append(persona)
+    if interrupted_prev:
+        lines.append(
+            "[Note: The user stopped the previous turn before it finished. "
+            "Ignore any unanswered request from that stopped turn and only respond to the new message below.]"
+        )
     lines.append("")
     lines.append(body)
     return "\n".join(lines)
@@ -211,6 +218,31 @@ def _clean_output(text: str) -> str:
     return _CTRL_RE.sub("", _ANSI_RE.sub("", text)).strip()
 
 
+def kill_process_tree(proc: Any, sig: int = signal.SIGTERM) -> None:
+    """Signal the harness process group (falling back to the direct process)."""
+    if proc is None or proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.send_signal(sig)
+        except (ProcessLookupError, OSError):
+            pass
+
+
+async def _terminate_proc(proc: Any) -> None:
+    if proc is None or proc.returncode is not None:
+        return
+    kill_process_tree(proc, signal.SIGTERM)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+    except asyncio.TimeoutError:
+        kill_process_tree(proc, signal.SIGKILL)
+        with contextlib.suppress(Exception):
+            await proc.wait()
+
+
 async def run_harness(cfg: HarnessConfig, session_id: str, prompt: str, chat_id: int,
                       sender_jid: str, attachments: list[dict[str, Any]], sock_path: str,
                       model: str = "", thinking: str = "", role: str = "admin",
@@ -245,6 +277,7 @@ async def run_harness(cfg: HarnessConfig, session_id: str, prompt: str, chat_id:
         stderr=asyncio.subprocess.PIPE,
         cwd=cwd,
         env=env,
+        start_new_session=True,
     )
     if on_proc is not None:
         on_proc(proc)
@@ -258,9 +291,11 @@ async def run_harness(cfg: HarnessConfig, session_id: str, prompt: str, chat_id:
     try:
         out_b, err_b = await asyncio.wait_for(proc.communicate(stdin_bytes), timeout=cfg.timeout_s)
     except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
+        await _terminate_proc(proc)
         return AdapterResult(returncode=124, stderr="Harness timed out after %ss" % int(cfg.timeout_s))
+    except asyncio.CancelledError:
+        await _terminate_proc(proc)
+        raise
     return AdapterResult(
         returncode=proc.returncode or 0,
         stdout=_clean_output(out_b.decode("utf-8", "replace")),

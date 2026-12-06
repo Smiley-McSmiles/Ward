@@ -13,7 +13,7 @@ from typing import Any
 from .. import aio, paths, util
 from ..api.server import _serialize_attachment
 from . import cards as card_store
-from .adapters import build_prompt, chat_workdir, delete_session, derive_session_id, run_harness
+from .adapters import build_prompt, chat_workdir, delete_session, derive_session_id, kill_process_tree, run_harness
 from .commands import is_admin_command, parse_command
 from .config import BridgeConfig, resolve_model_alias, thinking_modes_for
 from .menu import render_help
@@ -50,6 +50,7 @@ class ChatState:
     run_task: asyncio.Task | None = None
     proc: Any = None
     replied_via_mcp: bool = False
+    interrupted: bool = False
 
 
 @dataclass
@@ -405,8 +406,9 @@ class BridgeRunner:
 
         st.debounce_task = aio.spawn(flush())
 
-    def _stop_turn(self, st: ChatState) -> bool:
+    def _stop_turn(self, st: ChatState, mark_interrupted: bool = True) -> bool:
         stopped = False
+        was_running = False
         if st.debounce_task and not st.debounce_task.done():
             st.debounce_task.cancel()
             stopped = True
@@ -417,10 +419,13 @@ class BridgeRunner:
         if st.run_task and not st.run_task.done():
             st.run_task.cancel()
             stopped = True
+            was_running = True
         if st.proc is not None and st.proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                st.proc.kill()
+            kill_process_tree(st.proc)
             stopped = True
+            was_running = True
+        if was_running and mark_interrupted:
+            st.interrupted = True
         return stopped
 
     @staticmethod
@@ -633,7 +638,8 @@ class BridgeRunner:
         elif cmd in ("accept", "deny"):
             reply = await self.resolve_pending_approval(cmd == "accept", arg)
         elif cmd in ("new", "clear"):
-            self._stop_turn(st)
+            self._stop_turn(st, mark_interrupted=False)
+            st.interrupted = False
             cfg = self.config.harnesses.get(st.harness)
             kind = (cfg.kind or cfg.name) if cfg else st.harness
             if cfg is not None and kind == "opencode":
@@ -711,10 +717,13 @@ class BridgeRunner:
                     shutil.copy2(lp, dst)
                 att["local_path"] = dst
         card = st.card
+        was_interrupted = st.interrupted
+        st.interrupted = False
         prompt = build_prompt(chat.id, sender_jid, body, atts, self.sock_path,
                               role=role, thinking=st.thinking, workdir=workdir,
                               card_name=card.name if card else "",
-                              persona=card_store.render_system(card, sender_jid) if card else "")
+                              persona=card_store.render_system(card, sender_jid) if card else "",
+                              interrupted_prev=was_interrupted)
         agent = self.config.admin_agent if is_admin else self.config.guest_agent
 
         async def typing_keepalive() -> None:

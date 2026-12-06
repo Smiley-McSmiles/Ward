@@ -307,6 +307,17 @@ class BridgeTests(unittest.TestCase):
                     self.assertEqual(len(prompts), 1)
                     st = runner._state_for(chat.id, True)
                     self.assertEqual(st.pending_texts, [])
+                    self.assertTrue(st.interrupted)
+
+                    # Next turn after stop includes the interrupted-turn note so the model ignores the stopped request
+                    turn2_done.clear()
+                    m6 = SimpleNamespace(outgoing=False, kind="text", sender_jid="owner@ex.org",
+                                         body="fresh question", attachments=[])
+                    await runner._handle_inbound(chat, m6, "owner@ex.org", is_admin=True)
+                    await asyncio.wait_for(turn2_done.wait(), timeout=2.0)
+                    await asyncio.sleep(0.05)
+                    self.assertIn("stopped the previous turn", prompts[-1])
+                    self.assertFalse(st.interrupted)
 
             asyncio.run(run())
             runner.close()
