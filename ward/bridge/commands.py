@@ -7,7 +7,7 @@ the card.  Rooms only take the ``!`` form, because room history is shared and a 
 from __future__ import annotations
 
 ANYONE_COMMANDS = ("help", "status", "stop", "new", "clear", "model")
-ADMIN_COMMANDS = ("harness", "provider", "thinking", "invite", "join", "pending", "accept", "deny")
+ADMIN_COMMANDS = ("harness", "provider", "thinking", "invite", "join", "pending", "accept", "deny", "keys")
 COMMANDS = ANYONE_COMMANDS + ADMIN_COMMANDS
 NO_ARG_COMMANDS = ("help", "status", "stop", "new", "clear", "pending")
 ALIASES = {"approve": "accept", "decline": "deny"}

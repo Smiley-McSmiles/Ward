@@ -637,6 +637,8 @@ class BridgeRunner:
             reply = self._pending_line()
         elif cmd in ("accept", "deny"):
             reply = await self.resolve_pending_approval(cmd == "accept", arg)
+        elif cmd == "keys":
+            reply = await self._handle_keys_command(chat, arg)
         elif cmd in ("new", "clear"):
             self._stop_turn(st, mark_interrupted=False)
             st.interrupted = False
@@ -675,6 +677,99 @@ class BridgeRunner:
         else:
             return
         await self.core.messaging.send_text(chat, reply)
+
+    async def _handle_keys_command(self, chat, arg: str) -> str:
+        from ..core.omemo import trust as _trust
+
+        parts = arg.split()
+        sub = "status"
+        target = ""
+        if parts:
+            first = parts[0].lower()
+            if first in ("status", "refresh", "reset"):
+                sub = first
+                if len(parts) > 1 and "@" in parts[1]:
+                    target = util.bare(parts[1])
+            elif "@" in parts[0]:
+                target = util.bare(parts[0])
+            else:
+                return "Usage: `keys [refresh / reset] [jid]`"
+        if not target:
+            if chat.type == "chat":
+                target = util.bare(chat.jid)
+            else:
+                return "Specify a JID in a room: `!keys refresh <jid>`"
+
+        sess = self.core.sessions.get(chat.account_id)
+        if sess is None or not sess.online:
+            return "Cannot manage keys for `%s`: account is offline." % target
+
+        pq = getattr(self.core, "pq", None)
+        pq_ok = pq is not None and getattr(pq, "available", False)
+        omemo = getattr(self.core, "omemo", None)
+        omemo_ok = omemo is not None and getattr(omemo, "available", False)
+
+        if sub == "reset":
+            if pq_ok:
+                await pq.forget_contact(sess, target)
+            if omemo_ok:
+                with contextlib.suppress(Exception):
+                    await omemo.forget_contact(sess, target)
+
+        if sub in ("refresh", "reset"):
+            if pq_ok:
+                await pq.refresh_devices(sess, target, force=True)
+                for d in await pq.list_devices(sess, target, refresh=False):
+                    if d.active and d.trust == "undecided":
+                        await pq.trust_device(sess, target, d.device_id, _trust.BLIND)
+            if omemo_ok:
+                with contextlib.suppress(Exception):
+                    await omemo.refresh(sess, target, force=True)
+                    for d in await omemo.devices(sess, target):
+                        if d.active and d.trust == "undecided":
+                            await omemo.set_trust(sess, target, d.device_id, _trust.BLIND)
+
+        lines: list[str] = []
+        if sub == "reset":
+            lines.append("Reset and refreshed encryption sessions for `%s`." % target)
+        elif sub == "refresh":
+            lines.append("Refreshed encryption keys for `%s`." % target)
+        else:
+            lines.append("Encryption keys for `%s`:" % target)
+
+        if pq_ok:
+            pq_devs = await pq.list_devices(sess, target, refresh=False)
+            if pq_devs:
+                items = [
+                    "`%d`%s (%s%s)" % (
+                        d.device_id,
+                        (" " + d.label) if d.label else "",
+                        d.trust,
+                        ", inactive" if not d.active else "",
+                    )
+                    for d in pq_devs
+                ]
+                lines.append("- **Ward PQ:** " + ", ".join(items))
+            else:
+                lines.append("- **Ward PQ:** none")
+        if omemo_ok:
+            o_devs = []
+            with contextlib.suppress(Exception):
+                o_devs = await omemo.devices(sess, target)
+            if o_devs:
+                items = [
+                    "`%d`%s (%s%s)" % (
+                        d.device_id,
+                        (" " + d.label) if d.label else "",
+                        d.trust,
+                        ", inactive" if not d.active else "",
+                    )
+                    for d in o_devs
+                ]
+                lines.append("- **OMEMO:** " + ", ".join(items))
+            else:
+                lines.append("- **OMEMO:** none")
+        return "\n".join(lines)
 
     async def _dispatch_turn(self, chat, sender_jid: str, st: ChatState, is_admin: bool = True) -> None:
         if st.run_task and not st.run_task.done():

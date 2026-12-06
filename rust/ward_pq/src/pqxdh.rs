@@ -103,8 +103,16 @@ pub fn init_session(
     // Generate ephemeral X25519 EK_A
     let (mut ek_a_sk, ek_a_pk) = generate_x25519_pair()?;
 
-    // Choose PQOPK if available, else fallback to PQSPK
-    let (pq_key_id, is_pqopk, pq_ek_bytes) = if let Some((id, ek)) = verified.pqopks.first() {
+    let pick_index = |len: usize| -> PqResult<usize> {
+        let mut buf = [0u8; 8];
+        getrandom::fill(&mut buf).map_err(|e| PqError::CryptoFailure(format!("getrandom failed: {e}")))?;
+        Ok((u64::from_le_bytes(buf) as usize) % len)
+    };
+
+    // Choose a random PQOPK if available, else fallback to PQSPK
+    let (pq_key_id, is_pqopk, pq_ek_bytes) = if !verified.pqopks.is_empty() {
+        let idx = pick_index(verified.pqopks.len())?;
+        let (id, ek) = &verified.pqopks[idx];
         (*id, true, ek.as_slice())
     } else {
         (verified.pqspk_id, false, verified.pqspk.as_slice())
@@ -116,8 +124,10 @@ pub fn init_session(
     ss_pq.copy_from_slice(ss_pq_arr.as_slice());
     ss_pq_arr.zeroize();
 
-    // Choose classical OPK if available
-    let (opk_id, opk_pk) = if let Some((id, pk)) = verified.opks.first() {
+    // Choose a random classical OPK if available
+    let (opk_id, opk_pk) = if !verified.opks.is_empty() {
+        let idx = pick_index(verified.opks.len())?;
+        let (id, pk) = &verified.opks[idx];
         (Some(*id), Some(*pk))
     } else {
         (None, None)

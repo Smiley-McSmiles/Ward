@@ -792,7 +792,7 @@ class PqService(GObject.Object):
             for jid, dev_id in targets:
                 key = "%s:%d" % (util.bare(jid), dev_id)
                 if key not in sessions_map:
-                    bundle = await self.fetch_bundle(session, jid, dev_id)
+                    bundle = await self.fetch_bundle(session, jid, dev_id, force=True)
                     if bundle is None:
                         continue
                     init_res = await aio.run_in_thread(
@@ -966,12 +966,14 @@ class PqService(GObject.Object):
                 thresh, DEFAULT_OPKS, thresh, DEFAULT_PQOPKS,
                 False, False,
             )
-            if not rot.get("changed"):
-                return
-            self._identities[aid] = rot["identity_state"]
-            self._own_bundles[aid] = rot["bundle"]
-            await self._storage(aid).save_identity(rot["identity_state"])
-            bundle = rot["bundle"]
+            if rot.get("changed"):
+                self._identities[aid] = rot["identity_state"]
+                self._own_bundles[aid] = rot["bundle"]
+                await self._storage(aid).save_identity(rot["identity_state"])
+                bundle = rot["bundle"]
+            else:
+                bundle = await aio.run_in_thread(ffi.export_bundle, identity, session.jid)
+                self._own_bundles[aid] = bundle
         if session.online:
             with contextlib.suppress(Exception):
                 await Pep.publish(

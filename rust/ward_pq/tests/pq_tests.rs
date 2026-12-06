@@ -482,8 +482,8 @@ fn test_out_of_order_delivery_initial_and_ratchet() {
         assert_eq!(unb64(dec.plaintext_b64.as_deref().unwrap()), format!("init-{idx}").as_bytes());
         if idx == 3 {
             assert!(dec.pqxdh_used);
-            assert_eq!(dec.consumed_opk_id, Some(1));
-            assert_eq!(dec.consumed_pqopk_id, Some(1));
+            assert!(dec.consumed_opk_id.is_some());
+            assert!(dec.consumed_pqopk_id.is_some());
         } else {
             assert!(!dec.pqxdh_used);
             assert_eq!(dec.consumed_opk_id, None);

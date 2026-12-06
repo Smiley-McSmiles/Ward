@@ -25,6 +25,7 @@ def render_help(*, is_admin: bool, current: str, cards: list[Card], default: Car
             ("`join <room>`", "Join a room"),
             ("`pending`", "List requests waiting for a decision"),
             ("`approve [target]` / `deny [target]`", "Accept or refuse a pending request"),
+            ("`keys [refresh / reset]`", "Show, refresh, or reset PQ and OMEMO keys for this chat"),
         ]
     lines = [
         "## Ward bridge · %s" % who,
