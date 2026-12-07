@@ -173,7 +173,7 @@ class E2E:
         acc = self.core.accounts.get(chat.account_id)
         if acc is not None and acc.option("encryption") == "pq":
             return "pq"
-        return self.core.settings.get("encryption.protocol", "pq") or "pq"
+        return self.core.settings.get("encryption.protocol", "omemo-legacy") or "omemo-legacy"
 
     def _omemo_has_peer_devices(self, omemo, account_id: int, jid: str) -> bool:
         if omemo is None or not getattr(omemo, "available", False):
@@ -236,6 +236,31 @@ class E2E:
                         not all(self._omemo_has_peer_devices(omemo, chat.account_id, j) for j in recips):
                     return "pq"
         return "omemo"
+
+    def effective_protocol(self, chat) -> str:
+        """Resolve concrete protocol: pq | omemo2 | omemo-legacy | pgp | none."""
+        meth = self.method(chat)
+        if meth in ("none", "pgp", "pq"):
+            return meth
+        omemo = self.core.omemo
+        if omemo is None:
+            return "omemo2"
+        if chat.encryption == "omemo2":
+            return "omemo2"
+        if chat.encryption in ("omemo", "omemo-legacy"):
+            return "omemo-legacy"
+        pref = self.preferred_protocol(chat)
+        state, _reason = omemo.describe(chat)
+        if state == "omemo-legacy":
+            return "omemo-legacy"
+        if pref == "omemo-legacy" and omemo.legacy_enabled:
+            devs = omemo._devices.get((chat.account_id, chat.jid))
+            if not devs or any(
+                "eu.siacs.conversations.axolotl" in getattr(d, "namespaces", ())
+                for d in devs
+            ):
+                return "omemo-legacy"
+        return "omemo2"
 
     def describe(self, chat) -> tuple[str, str]:
         """(state, reason) for the chat header: what will happen to the next message, in plain words."""
@@ -349,8 +374,10 @@ class E2E:
             return el, ""
         if chat.encryption == "omemo2":
             force = "omemo2"
-        elif preferred == "omemo-legacy":
+        elif chat.encryption in ("omemo", "omemo-legacy"):
             force = "omemo-legacy"
+        elif preferred == "omemo-legacy":
+            force = "prefer-legacy"
         else:
             force = ""
         return await self._encrypt_omemo(omemo, session, chat, el, policy, force=force)

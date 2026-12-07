@@ -11,8 +11,8 @@ from . import compat, lifetime, widgets
 from .dialogs import BaseDialog, online_session
 
 NOTIFY = (("default", "Default"), ("all", "All messages"), ("mentions", "Mentions and replies"), ("none", "None"))
-ENCRYPTION = (("default", "Default"), ("pq", "PQ"), ("omemo2", "OMEMO 2"),
-              ("omemo-legacy", "OMEMO"), ("pgp", "GPG/PGP"), ("off", "Off"))
+ENCRYPTION = (("default", "Default (Auto)"), ("pq", "Ward PQ"), ("omemo2", "OMEMO 2"),
+              ("omemo-legacy", "OMEMO (legacy)"), ("pgp", "GPG/PGP"), ("off", "Off"))
 
 
 def DetailsDialog(window, chat: ChatItem, page: str = ""):

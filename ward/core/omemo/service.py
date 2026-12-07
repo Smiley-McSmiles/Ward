@@ -877,7 +877,7 @@ class OmemoService(GObject.Object):
         elif chat.encryption in ("omemo", "omemo-legacy"):
             forced = "omemo-legacy"
         elif chat.encryption in ("", "default"):
-            forced = "omemo-legacy" if self.core.settings.get("encryption.protocol", "pq") == "omemo-legacy" else ""
+            forced = "prefer-legacy" if self.core.settings.get("encryption.protocol", "omemo-legacy") == "omemo-legacy" else ""
         else:
             forced = ""
         if forced == "omemo-legacy" and not self.legacy_enabled:
@@ -886,11 +886,13 @@ class OmemoService(GObject.Object):
             if forced == "omemo-legacy":
                 return "omemo-legacy", _("Forced legacy OMEMO: only the text is encrypted, reactions and replies "
                                          "are not")
+            if forced == "prefer-legacy" and self.legacy_enabled:
+                return "omemo-legacy", _("Encrypted with OMEMO (legacy)")
             return "omemo", _("Forced OMEMO 2") if forced == "omemo2" else ""
         jid = chat.jid if chat.type == "chat" else ""
         devices = self._devices.get((acc.id, jid))
         if devices is None:
-            return ("omemo-legacy" if forced == "omemo-legacy" else "omemo"), ""
+            return ("omemo-legacy" if (forced in ("omemo-legacy", "prefer-legacy") and self.legacy_enabled) else "omemo"), ""
         name = chat.name or chat.jid
         usable = [d for d in devices if d.trust_level_name in trust.ENCRYPT_TO and any(a for _n, a in d.active)]
         if not devices:
@@ -912,6 +914,10 @@ class OmemoService(GObject.Object):
                 return "blocked", _("None of %s's devices supports legacy OMEMO") % name
             return "omemo-legacy", _("Forced legacy OMEMO: only the text is encrypted, reactions and replies "
                                      "are not")
+        if forced == "prefer-legacy" and self.legacy_enabled:
+            if any(NS1 in d.namespaces for d in usable):
+                return "omemo-legacy", _("Encrypted end-to-end with OMEMO (legacy)")
+            return "omemo", _("Encrypted end-to-end with OMEMO 2")
         legacy_only = [d for d in usable if NS2 not in d.namespaces]
         if legacy_only:
             if not self.legacy_enabled:
@@ -956,7 +962,25 @@ class OmemoService(GObject.Object):
         # encrypt the entire stanza (including carbons for our own devices) with legacy OMEMO rather
         # than emitting a split NS2+NS1 hybrid stanza.
         peer_recipients = {r for r in recipients if r != acc.jid}
-        if not force and self.legacy_enabled and body is not None and peer_recipients:
+        if force == "prefer-legacy":
+            if self.legacy_enabled and body is not None:
+                if not peer_recipients:
+                    force = "omemo-legacy"
+                else:
+                    peer_has_ns1 = any(
+                        NS1 in d.namespaces and any(a for _ns, a in d.active)
+                        for jid in peer_recipients
+                        for d in self._devices.get((acc.id, jid), ())
+                    )
+                    peer_has_ns2 = any(
+                        NS2 in d.namespaces and any(a for _ns, a in d.active)
+                        for jid in peer_recipients
+                        for d in self._devices.get((acc.id, jid), ())
+                    )
+                    force = "omemo-legacy" if (peer_has_ns1 or not peer_has_ns2) else ""
+            else:
+                force = ""
+        elif not force and self.legacy_enabled and body is not None and peer_recipients:
             peer_has_ns2 = any(
                 NS2 in d.namespaces and any(a for _ns, a in d.active)
                 for jid in peer_recipients
@@ -967,7 +991,12 @@ class OmemoService(GObject.Object):
                 for jid in peer_recipients
                 for d in self._devices.get((acc.id, jid), ())
             )
-            if not peer_has_ns2 and peer_has_ns1:
+            peer_has_legacy_only = any(
+                NS1 in d.namespaces and NS2 not in d.namespaces and any(a for _ns, a in d.active)
+                for jid in peer_recipients
+                for d in self._devices.get((acc.id, jid), ())
+            )
+            if peer_has_legacy_only or (not peer_has_ns2 and peer_has_ns1):
                 force = "omemo-legacy"
         plaintexts: dict[str, bytes] = {}
         order: list[str] = []

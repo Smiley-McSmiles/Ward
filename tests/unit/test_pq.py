@@ -630,7 +630,7 @@ class TestDepsAndSchema(unittest.TestCase):
         for key, spec in schema.ACCOUNT_SPECS.items():
             self.assertEqual(schema.coerce(spec, spec.default), spec.default, key)
         self.assertEqual(schema.coerce(schema.ACCOUNT_SPECS["encryption"], "pq"), "pq")
-        self.assertEqual(schema.SPECS["encryption.protocol"].default, "pq")
+        self.assertEqual(schema.SPECS["encryption.protocol"].default, "omemo-legacy")
         for proto in ("pq", "omemo2", "omemo-legacy"):
             self.assertEqual(schema.coerce(schema.SPECS["encryption.protocol"], proto), proto)
         pq_choice = dict(schema.ACCOUNT_SPECS["encryption"].choices)
@@ -693,22 +693,28 @@ class TestPqDefaultsCascadeAndWarnings(unittest.IsolatedAsyncioTestCase):
 
             async def encrypt(self, _s, _c, _el, force=""):
                 self.calls.append(force)
-                return _el, ("omemo" if force == "omemo-legacy" else "omemo2")
+                return _el, ("omemo" if force in ("omemo-legacy", "prefer-legacy") else "omemo2")
 
         omemo = _FakeOmemo()
         self.core.omemo = omemo
 
-        # 1. Peer has NO PQ devices and NO known OMEMO devices yet: tries PQ, raises PqNoPeerDevices,
-        # falls back to OMEMO with force="" (OMEMO 2 preferred, legacy OMEMO tertiary).
+        # 1. Default settings use lowest compatible protocol ("omemo-legacy" -> force="prefer-legacy").
+        out, used = await self.core.e2e.encrypt(self.sess_a, chat, el)
+        self.assertEqual(used, "omemo")
+        self.assertEqual(omemo.calls, ["prefer-legacy"])
+
+        # 2. Under encryption.protocol="pq", peer with no PQ and no OMEMO tries PQ, falls back to OMEMO force="".
+        omemo.calls.clear()
+        self.settings.set("encryption.protocol", "pq")
         out, used = await self.core.e2e.encrypt(self.sess_a, chat, el)
         self.assertEqual(used, "omemo2")
         self.assertEqual(omemo.calls, [""])
 
-        # 2. Once peer has known OMEMO devices and zero PQ devices, method() returns "omemo"
+        # 3. Once peer has known OMEMO devices and zero PQ devices, method() returns "omemo"
         omemo._devices[(self.acc_a.id, "bob@example.org")] = [SimpleNamespace(namespaces={"urn:xmpp:omemo:2"})]
         self.assertEqual(self.core.e2e.method(chat), "omemo")
 
-        # 3. If peer advertises an UNTRUSTED/UNDECIDED PQ device, NO silent downgrade to OMEMO!
+        # 4. If peer advertises an UNTRUSTED/UNDECIDED PQ device under pq protocol, NO silent downgrade to OMEMO!
         self.settings.set("encryption.trust", "manual")
         self.pep_store[("bob@example.org", pq_stanzas.NS_PQ_DEVICES)] = pq_stanzas.build_device_list({77: "BobPhone"})
         self.pep_store[("bob@example.org", pq_stanzas.NS_PQ_BUNDLES + "77")] = pq_stanzas.build_bundle(_sample_bundle(77))
@@ -720,7 +726,7 @@ class TestPqDefaultsCascadeAndWarnings(unittest.IsolatedAsyncioTestCase):
         self.assertNotIsInstance(ctx.exception, PqNoPeerDevices)
         self.assertEqual(omemo.calls, [])
 
-        # 4. Preference overrides: omemo2 uses force="", omemo-legacy uses force="omemo-legacy"
+        # 5. Preference overrides: omemo2 uses force="", omemo-legacy default uses force="prefer-legacy"
         self.settings.set("encryption.protocol", "omemo2")
         self.assertEqual(self.core.e2e.method(chat), "omemo")
         _, used = await self.core.e2e.encrypt(self.sess_a, chat, el)
@@ -729,8 +735,12 @@ class TestPqDefaultsCascadeAndWarnings(unittest.IsolatedAsyncioTestCase):
 
         self.settings.set("encryption.protocol", "omemo-legacy")
         _, used = await self.core.e2e.encrypt(self.sess_a, chat, el)
-        self.assertEqual(omemo.calls[-1], "omemo-legacy")
+        self.assertEqual(omemo.calls[-1], "prefer-legacy")
         self.assertEqual(used, "omemo")
+
+        # Explicit chat override "pq" uses PQ even when default is omemo-legacy
+        chat_pq = ChatItem(id=4, account_id=self.acc_a.id, jid="bob@example.org", type="chat", encryption="pq")
+        self.assertEqual(self.core.e2e.method(chat_pq), "pq")
 
         # Explicit chat override "omemo2" keeps force="omemo2"
         chat_om2 = ChatItem(id=2, account_id=self.acc_a.id, jid="bob@example.org", type="chat", encryption="omemo2")
@@ -798,11 +808,14 @@ class TestPqDefaultsCascadeAndWarnings(unittest.IsolatedAsyncioTestCase):
             state, _ = omemo.describe(chat)
             self.assertEqual(state, "omemo")
 
-            # Under omemo-legacy preference, describe forces omemo-legacy
+            # Under omemo-legacy default, describe gracefully upgrades to OMEMO 2 for OMEMO-2-only peer,
+            # uses omemo-legacy when peer supports Legacy, and blocks when explicitly forced to omemo-legacy.
             self.settings.set("encryption.protocol", "omemo-legacy")
             with mock.patch.object(OmemoService, "legacy_enabled", new_callable=mock.PropertyMock, return_value=True):
-                # dev_om2 lacks NS1, so describe blocks when forced to legacy
                 state, _ = omemo.describe(chat)
+                self.assertEqual(state, "omemo")
+                forced_chat = ChatItem(id=4, account_id=self.acc_a.id, jid="bob@example.org", type="chat", encryption="omemo-legacy")
+                state, _ = omemo.describe(forced_chat)
                 self.assertEqual(state, "blocked")
                 dev_om1 = SimpleNamespace(trust_level_name=TRUSTED, active=[(NS1, True)], namespaces={NS1})
                 omemo._devices[(self.acc_a.id, "bob@example.org")] = [dev_om1]

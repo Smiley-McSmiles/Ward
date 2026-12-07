@@ -1439,18 +1439,32 @@ class ConversationView(Gtk.Box):
         elif state in ("pq", "omemo", "pgp"):
             box.append(widgets.label(_("Only the people in this chat can read the messages, not the servers."),
                                      ["dim-label"], wrap=True))
-        proto = self.core.settings.get("encryption.protocol", "pq")
-        proto_label = {"pq": _("PQ"), "omemo2": _("OMEMO 2"), "omemo-legacy": _("OMEMO")}.get(proto, _("PQ"))
-        choices = [("default", _("Default (%s)") % proto_label)]
+        from types import SimpleNamespace
+        default_chat = SimpleNamespace(
+            account_id=chat.account_id,
+            jid=chat.jid,
+            type=chat.type,
+            name=chat.name,
+            encryptable=chat.encryptable,
+            encryption="default",
+        )
+        eff = self.core.e2e.effective_protocol(default_chat)
+        eff_label = {
+            "pq": _("Ward PQ"),
+            "omemo2": _("OMEMO 2"),
+            "omemo-legacy": _("OMEMO (legacy)"),
+            "pgp": _("GPG/PGP"),
+        }.get(eff, _("Off"))
+        choices = [("default", _("Default (Auto — %s)") % eff_label)]
         pq = getattr(self.core, "pq", None)
         if (pq is not None and pq.available) or chat.encryption == "pq":
-            choices.append(("pq", _("PQ")))
+            choices.append(("pq", _("Ward PQ")))
         omemo = self.core.omemo
         if (omemo is not None and omemo.available) or chat.encryption == "omemo2":
             choices.append(("omemo2", _("OMEMO 2")))
         if (omemo is not None and omemo.available and omemo.legacy_enabled) or \
                 chat.encryption in ("omemo", "omemo-legacy"):
-            choices.append(("omemo-legacy", _("OMEMO")))
+            choices.append(("omemo-legacy", _("OMEMO (legacy)")))
         if self.core.pgp is not None and self.core.pgp.enabled and chat.type == "chat":
             choices.append(("pgp", _("GPG/PGP")))
         choices.append(("off", _("Off")))
