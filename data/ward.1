@@ -6,17 +6,21 @@ ward \- private messaging on the open XMPP network
 [\fIOPTIONS\fR] [\fIURI\fR...]
 .SH DESCRIPTION
 .B ward
-is an XMPP (Jabber) client for GTK 4 and libadwaita. Chats are end-to-end encrypted by default using
+is an XMPP (Jabber) client for GTK 4 and libadwaita, and can also run without GTK as a headless XMPP
+daemon (\fB\-\-headless\fR), a local Unix-socket JSON-RPC API (\fB\-\-api\fR), a stdio Model Context
+Protocol (MCP) server (\fB\-\-mcp\fR), and an AI coding-harness bridge (\fB\-\-bridge\fR).
+.PP
+Chats are end-to-end encrypted by default using
 .B PQ
-(\fIurn:ward:pq:0\fR, PQXDH + SPQR via the native Rust \fBlibward_pq\fR library), with automatic fallback to
-OMEMO 2 (secondary) and legacy OMEMO 0.3 (tertiary) when a contact does not advertise PQ support. When a new
-contact or chat request uses OMEMO or OMEMO 2, Ward displays a pre-quantum encryption warning. OpenPGP is also
-available as an option and shares its keys with GPGMan and GnuPG.
+(\fIurn:ward:pq:0\fR, PQXDH + SPQR via the native Rust \fBlibward_pq\fR library), with automatic
+fallback to OMEMO 2 (secondary) and legacy OMEMO 0.3 (tertiary) when a contact does not advertise PQ
+support. When a new contact or chat request uses OMEMO or OMEMO 2, Ward displays a pre-quantum
+encryption warning. OpenPGP is also available as an option and shares its keys with GPGMan and GnuPG.
 .PP
 Running
 .B ward
-while it is already running brings the existing window to the front. \fBxmpp:\fR links (RFC 5122) given on the
-command line open the right chat, group or invitation.
+in GUI mode while it is already running brings the existing window to the front. \fBxmpp:\fR links
+(RFC 5122) given on the command line open the right chat, group, or invitation.
 .SH OPTIONS
 .TP
 .BR \-b ", " \-\-background
@@ -26,53 +30,61 @@ Start without a window and stay connected; used by "Start at login".
 Quit the running instance.
 .TP
 .B \-\-check
-Print which libraries and optional features (including Ward PQ, OMEMO, OpenPGP, and GStreamer) are available,
-with the commands to install what is missing, and exit.
+Print which libraries and optional features (including Ward PQ, OMEMO, OpenPGP, and GStreamer) are
+available, with the commands to install what is missing, and exit.
 .TP
 .B \-\-memory\-report
 Show where the running Ward's memory goes.
 .TP
 .BI \-\-profile " NAME"
-Use an isolated profile directory (sets \fBWARD_HOME\fR).
+Use an isolated profile directory (sets \fBWARD_HOME\fR to
+\fI~/.local/share/ward\-profiles/NAME\fR unless \fBWARD_HOME\fR is already set).
 .TP
 .B \-\-headless
 Run Ward core and the local Unix-socket JSON-RPC API without GTK.
 .TP
 .B \-\-bridge
-Enable the AI harness bridge in headless mode.
+Enable the AI harness bridge in headless mode (requires \fB\-\-headless\fR).
 .TP
 .B \-\-mcp
-Run the stdio MCP server backed by the running Ward JSON-RPC API.
+Run the stdio MCP server backed by the running Ward JSON-RPC API socket.
 .TP
 .BI \-\-api " METHOD" " " [ JSON ]
-Call the running Ward JSON-RPC API over its Unix socket.
+Call a method on the running Ward JSON-RPC API over its Unix socket and print the JSON response.
 .TP
 .B \-\-setup\-agent
-Configure an agent XMPP account and \fIbridge.toml\fR from the command line.
+Configure an isolated agent XMPP account (storing credentials in \fIpasswords.json\fR) and write an
+initial \fIbridge.toml\fR from the command line.
 .TP
 .BI \-\-jid " JID"
-Agent JID for \fB\-\-setup\-agent\fR.
+Agent XMPP JID for \fB\-\-setup\-agent\fR (e.g. \fIbot@example.org\fR).
 .TP
 .BI \-\-password\-file " PATH"
-Password file for \fB\-\-setup\-agent\fR.
+File containing the agent account password for \fB\-\-setup\-agent\fR (avoids interactive prompt).
 .TP
 .BI \-\-owner " JID"
-Owner bare JID for \fB\-\-setup\-agent\fR (repeatable).
+Owner (admin) bare JID for \fB\-\-setup\-agent\fR; may be repeated to add multiple owners.
 .TP
 .BI \-\-harness " NAME"
-Default AI harness for bridge mode (e.g. \fIagy\fR, \fIopencode\fR, \fIclaude\fR, \fIcodex\fR, \fIopenclaw\fR, \fIhermes\fR).
+Default AI harness for bridge mode (\fIagy\fR, \fIantigravity\fR, \fIopencode\fR, \fIclaude\fR,
+\fIcodex\fR, \fIopenclaw\fR, or \fIhermes\fR).
 .TP
 .BI \-\-model " NAME"
-Default model or alias for bridge mode.
+Default model or alias for bridge mode (e.g. \fIhydrogen\fR, \fIopenrouter/deepseek/deepseek-v4.1-flash-1017\fR,
+or \fIollama/gemma4:26b-64k\fR).
 .TP
 .BI \-\-workdir " DIR"
 Base workspace directory for per-chat isolated agent directories.
 .TP
 .B \-\-systemd
-Install and start a systemd user (or system with \fB\-\-user\fR) service for headless bridge mode.
+Install, enable, and start a systemd auto-restarting service for headless bridge mode. Installs a user
+unit (\fI~/.config/systemd/user/ward[\-PROFILE].service\fR) by default, or a sandboxed system unit
+(\fI/etc/systemd/system/ward[\-PROFILE].service\fR) when combined with \fB\-\-user\fR.
 .TP
 .BI \-\-user " USER"
-OS user to run the systemd bridge service as.
+OS user to run the headless daemon or systemd bridge service as. When paired with \fB\-\-systemd\fR
+and \fB\-\-workdir\fR, locks down filesystem access with \fIProtectSystem=strict\fR,
+\fIProtectHome=read-only\fR, and explicit \fIReadWritePaths=\fR.
 .TP
 .B \-\-debug
 Log everything to the terminal. Passwords and tokens are masked.
@@ -81,51 +93,385 @@ Log everything to the terminal. Passwords and tokens are masked.
 Print the version and exit.
 .TP
 .BR \-h ", " \-\-help
-Show a short help.
+Show a short help message and exit.
+.SH HEADLESS MODE AND LOCAL JSON API
+Headless mode runs Ward's full XMPP, PQ, OMEMO, OpenPGP, and SQLite stack without GTK or a display
+server, exposing a newline-delimited JSON-RPC 2.0 server over a local Unix socket (\fI0600\fR).
+.PP
+The socket path is determined in order by:
+.IP 1. 3
+\fBWARD_SOCKET\fR if set in the environment.
+.IP 2. 3
+\fI$WARD_HOME/state/ward.sock\fR when \fBWARD_HOME\fR (or \fB\-\-profile\fR) is set.
+.IP 3. 3
+\fI$XDG_RUNTIME_DIR/ward/ward.sock\fR (or \fI<profile>.sock\fR), falling back to
+\fI~/.local/state/ward/ward.sock\fR.
+.PP
+An exclusive flock file (\fIward.sock.lock\fR) prevents duplicate headless instances on the same socket.
+.PP
+Use \fB\-\-api\fR to invoke RPC methods directly from scripts or the shell:
+.PP
+.RS
+.nf
+ward \-\-profile bot \-\-api status
+ward \-\-profile bot \-\-api list_chats '{"unread_only": true}'
+ward \-\-profile bot \-\-api get_messages '{"jid": "alex@example.org", "limit": 20}'
+ward \-\-profile bot \-\-api send_message '{"jid": "alex@example.org", "body": "Hello"}'
+ward \-\-profile bot \-\-api send_file '{"jid": "alex@example.org", "path": "/tmp/report.pdf"}'
+ward \-\-profile bot \-\-api wait_for_messages '{"timeout": 60}'
+.fi
+.RE
+.PP
+Supported JSON-RPC methods:
+\fBstatus\fR, \fBlist_chats\fR, \fBget_messages\fR, \fBsearch_messages\fR, \fBwait_for_messages\fR,
+\fBsend_message\fR, \fBsend_file\fR, \fBsend_reaction\fR, \fBmark_read\fR, \fBlist_requests\fR,
+\fBsend_invite\fR, \fBaccept_request\fR, \fBdecline_request\fR, and \fBrequest_tool_clearance\fR.
+.SH STDIO MCP SERVER
+Running \fBward \-\-mcp\fR (optionally with \fB\-\-profile NAME\fR) starts a Model Context Protocol
+server on standard input/output backed by the running headless daemon's Unix socket. Image attachments
+returned by \fBget_messages\fR and \fBwait_for_messages\fR are automatically included as MCP image
+content blocks.
+.PP
+Exposed MCP tools:
+\fBward_status\fR, \fBlist_chats\fR, \fBget_messages\fR, \fBsearch_messages\fR,
+\fBwait_for_messages\fR, \fBsend_message\fR, \fBsend_file\fR, \fBsend_reaction\fR, \fBmark_read\fR,
+\fBlist_requests\fR, \fBsend_invite\fR, \fBaccept_request\fR, \fBdecline_request\fR, and
+\fBrequest_tool_clearance\fR.
+.PP
+Registering Ward's MCP server with supported harnesses:
+.TP
+.B Antigravity CLI (\fIagy\fB)
+.nf
+agy mcp add ward \-\- ward \-\-profile gemini\-bot \-\-mcp
+.fi
+.TP
+.B OpenCode (\fIopencode\fB)
+Add to \fI~/.config/opencode/opencode.json\fR (plain JSON without comments):
+.nf
+{
+  "mcp": {
+    "ward": {
+      "type": "local",
+      "command": ["/usr/local/bin/ward", "\-\-profile", "bot", "\-\-mcp"],
+      "enabled": true
+    }
+  }
+}
+.fi
+.TP
+.B Claude Code (\fIclaude\fB)
+.nf
+claude mcp add \-\-transport stdio ward \-\- ward \-\-profile claude\-bot \-\-mcp
+.fi
+.TP
+.B OpenAI Codex CLI (\fIcodex\fB)
+.nf
+codex mcp add ward \-\- ward \-\-profile codex\-bot \-\-mcp
+.fi
+.TP
+.B OpenClaw (\fIopenclaw\fB) and Hermes (\fIhermes\fB)
+Configure a stdio MCP server invoking:
+.nf
+ward \-\-profile <profile> \-\-mcp
+.fi
+or configure the harness binary and environment under \fI[harnesses.openclaw]\fR or
+\fI[harnesses.hermes]\fR in \fIbridge.toml\fR.
+.SH AI HARNESS BRIDGE
+Combining \fB\-\-headless \-\-bridge\fR listens for incoming XMPP messages (direct chats and MUC rooms),
+debounces rapid follow-ups, serializes turns per chat (queueing follow-ups while a turn is active),
+sends XEP-0085 \fIcomposing\fR keepalives, and invokes the configured AI harness.
+.PP
+Built-in harness adapters:
+\fBagy\fR (alias \fBantigravity\fR), \fBopencode\fR, \fBclaude\fR, \fBcodex\fR, \fBopenclaw\fR,
+and \fBhermes\fR (plus custom \fIcommand\fR and \fIwebhook\fR entries in \fIbridge.toml\fR).
+.PP
+Built-in model aliases (overridable in \fI[aliases]\fR):
+\fBhydrogen\fR (\fIgemini-4-hydrogen-medium\fR), \fBneon\fR (\fIgemini-4-neon-medium\fR),
+\fBcarbon\fR (\fIgemini-4-carbon-medium\fR), \fBargon\fR (\fIgemini-4-argon-medium\fR),
+\fBflash\fR (\fIgemini-3.8-flash-medium\fR), \fBpro\fR, and \fBflash_lite\fR.
+.SS Bridge Configuration (bridge.toml)
+Located at \fI<config_dir>/bridge.toml\fR (for a named profile:
+\fI~/.local/share/ward\-profiles/<profile>/config/bridge.toml\fR):
+.PP
+.RS
+.nf
+[bridge]
+owners = ["you@example.org"]
+allow_guests = true
+auto_accept_owners = true
+room_respond = "always"          # "always" or "mention"
+default_harness = "opencode"
+default_model = "openrouter/deepseek/deepseek-v4.1-flash-1017"
+guest_harness = "opencode"
+guest_model = "openrouter/deepseek/deepseek-v4.1-flash-1017"
+debounce_ms = 1200
+workdir = "/var/lib/bot-ward/workspaces"
+cards_dir = "/var/lib/bot-ward/.config/ward/models"
+admin_agent = "ward-admin"
+guest_agent = "ward-guest"
+
+[harnesses.opencode]
+timeout_s = 1800
+.fi
+.RE
+.SH ISOLATED SYSTEM USER AND SYSTEMD SETUP
+To keep an AI agent isolated from your personal home directory, run it under a dedicated system user
+(UID < 1000, \fInologin\fR shell) with a sandboxed systemd unit.
+.SS Complete Antigravity (agy) Example
+.IP 1. 3
+Create the isolated system user and install \fBagy\fR in a shared PATH:
+.RS
+.nf
+sudo useradd \-r \-m \-d /var/lib/gemini \-s /usr/sbin/nologin gemini
+sudo install \-m 0755 ~/.local/bin/agy /usr/local/bin/agy
+.fi
+.RE
+.IP 2. 3
+Configure the agent's XMPP account and \fIbridge.toml\fR as that user (changing into
+\fI/var/lib/gemini\fR first avoids permission errors if your own home is \fI0700\fR):
+.RS
+.nf
+sudo bash \-c 'cd /var/lib/gemini && exec runuser \-u gemini \-\- \\
+  env \-i HOME=/var/lib/gemini PATH=/usr/local/bin:/usr/bin:/bin \\
+  ward \-\-profile gemini\-bot \-\-setup\-agent \\
+  \-\-jid bot@example.org \-\-owner you@example.org \-\-harness agy'
+.fi
+.RE
+.IP 3. 3
+Register Ward's MCP server for \fBagy\fR and sign in once:
+.RS
+.nf
+sudo \-u gemini \-H agy mcp add ward \-\- ward \-\-profile gemini\-bot \-\-mcp
+sudo \-u gemini \-H agy
+.fi
+.RE
+.IP 4. 3
+Install and start the sandboxed systemd system service:
+.RS
+.nf
+sudo ward \-\-profile gemini\-bot \-\-headless \-\-bridge \-\-systemd \\
+  \-\-user gemini \-\-harness agy \-\-model hydrogen \\
+  \-\-workdir /var/lib/gemini/workspaces
+.fi
+.RE
+.IP 5. 3
+Verify the running service and API:
+.RS
+.nf
+sudo systemctl status ward\-gemini\-bot.service
+sudo journalctl \-u ward\-gemini\-bot.service \-f
+sudo \-u gemini \-H env \-i HOME=/var/lib/gemini \\
+  PATH=/usr/local/bin:/usr/bin:/bin \\
+  ward \-\-profile gemini\-bot \-\-api status
+.fi
+.RE
+.PP
+When \fB\-\-systemd\fR is used with \fB\-\-user\fR and \fB\-\-workdir\fR, Ward writes
+\fI/etc/systemd/system/ward\-<profile>.service\fR with \fINoNewPrivileges=yes\fR,
+\fIPrivateTmp=yes\fR, \fIProtectSystem=strict\fR, \fIProtectHome=read-only\fR, and
+\fIReadWritePaths=\fR restricted to \fB\-\-workdir\fR plus the service user's
+\fI.local/share\fR, \fI.local/state\fR, \fI.cache\fR, \fI.config/opencode\fR, and \fI.gemini\fR
+directories.
+.SS OpenCode Note
+For \fBopencode\fR under an isolated user, run provider login with \fB\-\-standalone\fR so it does not
+attach to another user's \fIopencode serve\fR daemon:
+.PP
+.RS
+.nf
+sudo bash \-c 'cd /var/lib/bot\-ward && exec runuser \-u bot\-ward \-\- \\
+  env \-i HOME=/var/lib/bot\-ward PATH=/usr/local/bin:/usr/bin:/bin \\
+  opencode auth login \-\-standalone'
+.fi
+.RE
+.SH PERSONA CARDS (TOML)
+Persona cards define reusable model + system-prompt presets under \fI[bridge] cards_dir\fR (default
+\fI<config_dir>/models\fR), organized by trust tier:
+.TP
+.I models/admin/*.toml
+Cards visible only to configured \fIowners\fR (admins).
+.TP
+.I models/guest/*.toml
+Cards visible to everyone (both guests and admins).
+.TP
+.I models/admin/default.toml\fR, \fImodels/guest/default.toml\fR, \fImodels/default.toml
+Loaded automatically when a new chat starts for that tier (or reset via \fB!model default\fR).
+.PP
+Example card (\fI~/.config/ward/models/admin/ada.toml\fR):
+.PP
+.RS
+.nf
+id = "ada"
+name = "Ada (Story)"
+base_model_id = "venice/deepseek-v4-1-flash-1017-uncensored"
+
+[params]
+system = """
+You are {{char}}, talking to {{user}}.
+"""
+.fi
+.RE
+.PP
+For \fIollama/...\fR cards, \fI[params]\fR may also specify \fIthink\fR (boolean), \fInum_ctx\fR,
+\fItemperature\fR, \fItop_p\fR, \fItop_k\fR, \fImin_p\fR, \fIrepeat_penalty\fR, \fInum_predict\fR,
+\fIseed\fR, and \fIstop\fR. When selected, Ward writes these into
+\fI~/.config/opencode/opencode.json\fR under \fIproviders.ollama.models.<id>\fR.
+.SH BRIDGE CHAT COMMANDS
+In a \fBdirect chat\fR, commands work either bare (e.g. \fIhelp\fR, \fImodel ada\fR) or prefixed with
+\fB!\fR (e.g. \fI!model ada\fR). In a \fBgroup chat (MUC)\fR, only the \fB!\fR prefix is recognized.
+.TP
+.B !help
+Render a Markdown menu of commands for the caller's tier and available persona cards. (Anyone)
+.TP
+.B !status
+Show active harness, persona card, model, thinking mode, running/queued turn count, and PQ/OMEMO
+encryption status. (Anyone)
+.TP
+.BI !model " CARD_ID" \fR | \fBdefault\fR | \fIPROVIDER/MODEL
+Switch the chat to a persona card (guests see \fIguest/\fR cards only), reset to the tier's
+\fIdefault.toml\fR, or (admin only) switch to a raw \fIprovider/model\fR with no persona.
+.TP
+.B !stop
+Terminate the active harness process group and mark the turn interrupted so the next turn ignores the
+stale prompt. (Anyone)
+.TP
+.BR !new ", " !clear
+Delete the active OpenCode session (or increment the session nonce on other harnesses) and start a
+fresh conversation. (Anyone)
+.TP
+.BI !thinking " [MODE]"
+List supported thinking modes for the active harness or set one (e.g. \fInone\fR, \fIlow\fR,
+\fImedium\fR, \fIhigh\fR; \fIxhigh\fR/\fImax\fR on \fIagy\fR). (Admin)
+.TP
+.BI !harness " [NAME|list]"
+List available harnesses or switch the chat's harness (\fIagy\fR, \fIopencode\fR, \fIclaude\fR,
+\fIcodex\fR, \fIopenclaw\fR, \fIhermes\fR). (Admin)
+.TP
+.BI !provider " [NAME|list]"
+Show, list, or switch provider prefix (\fIopenrouter\fR, \fIvenice\fR, \fIopencode\fR, \fIollama\fR).
+(Admin)
+.TP
+.BI !invite " JID [ROOM]"
+Send a contact subscription request or invite \fIJID\fR to \fIROOM\fR. (Admin)
+.TP
+.BI !join " ROOM"
+Join a MUC room. (Admin)
+.TP
+.B !pending
+List pending contact requests, room invites, and guest tool-clearance requests. (Admin)
+.TP
+.BI !approve " [TARGET]" "\fR, " !deny " [TARGET]"
+Approve (alias \fB!accept\fR) or deny (alias \fB!decline\fR) a pending contact, room, or tool-clearance
+request. (Admin)
+.TP
+.BI !keys " [refresh|reset] [JID]"
+Inspect, refresh, or reset PQ and OMEMO encryption sessions for the chat (or specified JID). (Admin)
+.SH GUEST ISOLATION AND STATE PATHS
+Bridge sessions enforce strict separation between owners (\fIadmin\fR) and non-owners (\fIguest\fR):
+.TP
+.B Per-chat workspaces
+Each chat runs in its own \fI0700\fR directory under \fI<workdir>/<safe\-jid>\-<hash8>/\fR (defaulting
+to \fI<data_dir>/workspaces/\fR). Incoming attachments are copied into
+\fI<chat\-workspace>/attachments/\fR (\fI0700\fR).
+.TP
+.B Guest MCP scoping
+For guest turns, the bridge sets \fBWARD_BRIDGE_ROLE=guest\fR and \fBWARD_CHAT_ID=<id>\fR in the
+harness environment. The MCP server restricts \fBlist_chats\fR, \fBget_messages\fR,
+\fBsearch_messages\fR, and \fBsend_message\fR to that \fIchat_id\fR only, and denies admin-only tools
+(\fBlist_requests\fR, \fBsend_invite\fR, \fBaccept_request\fR, \fBdecline_request\fR).
+.TP
+.B Private tool clearance
+Guests running under a read-only \fIguest_agent\fR (e.g. \fIward\-guest\fR) can request temporary
+permission for a tool via MCP \fBrequest_tool_clearance\fR. Ward notifies the assigned admin with the
+tool name only, keeping guest prompts and arguments private, until the admin runs \fB!approve\fR or
+\fB!deny\fR.
+.TP
+.B Persistent bridge state
+Per-chat selections (\fIharness\fR, \fIprovider\fR, \fIcard_id\fR, \fImodel\fR, \fIthinking\fR,
+\fInonce\fR, \fIis_admin\fR) are persisted atomically (\fI0600\fR) in \fIbridge_state.json\fR
+alongside the Unix socket (e.g.
+\fI~/.local/share/ward\-profiles/<profile>/state/bridge_state.json\fR) and survive service restarts
+and reboots.
 .SH ENVIRONMENT
 .TP
 .B WARD_HOME
-Keep all settings, history and caches in this folder instead of the XDG folders.
+Keep all config, data, cache, and state subdirectories under this folder instead of XDG paths.
+\fB\-\-profile NAME\fR sets this to \fI~/.local/share/ward\-profiles/NAME\fR.
+.TP
+.B WARD_SOCKET
+Override the Unix socket path used by \fB\-\-headless\fR, \fB\-\-api\fR, and \fB\-\-mcp\fR.
+.TP
+.B WARD_BRIDGE_ROLE
+Set automatically by the bridge (\fIadmin\fR or \fIguest\fR) to enforce MCP tool permissions.
+.TP
+.B WARD_CHAT_ID
+Set automatically by the bridge for guest turns to scope MCP operations to a single chat ID.
 .TP
 .B WARD_LOG
-Log level: debug, info or warning.
+Log level: \fIdebug\fR, \fIinfo\fR, or \fIwarning\fR.
 .TP
 .B WARD_OFFLINE
-When set, open everything without connecting.
+When set, open everything without connecting to XMPP servers.
 .TP
 .B WARD_PQ_LIB
 Optional override path to \fIlibward_pq.so\fR (or \fI.dylib\fR).
 .TP
+.B WARD_RENDERER
+Override GTK renderer (\fIauto\fR, \fIopengl\fR, \fIsoftware\fR, or a GSK renderer name).
+.TP
 .B WARD_SECRETS
-Where passwords are kept: keyring, file or memory (overrides the per-account setting).
+Where passwords are kept: \fIkeyring\fR, \fIfile\fR, or \fImemory\fR (overrides the per-account
+setting).
 .TP
 .B WARD_VENDOR
-An extra folder of Python libraries (set by the launcher that install.sh writes).
+An extra folder of Python libraries (set by the launcher written by \fIinstall.sh\fR).
 .SH FILES
 .TP
 .I ~/.config/ward/settings.json
 Settings (including \fIencryption.protocol\fR). Accounts and per-chat settings are in the database.
 .TP
+.I ~/.config/ward/bridge.toml
+AI harness bridge configuration (or \fI$WARD_HOME/config/bridge.toml\fR for named profiles).
+.TP
+.I ~/.config/ward/models/
+Persona card directory containing \fIadmin/*.toml\fR, \fIguest/*.toml\fR, and \fIdefault.toml\fR.
+.TP
 .I ~/.config/ward/custom.css
-Optional style sheet, loaded last when enabled in Preferences.
+Optional GTK style sheet, loaded last when enabled in Preferences.
 .TP
 .I ~/.local/share/ward/ward.db
-Messages, contacts, chats and encryption keys (SQLite).
+Messages, contacts, chats, and PQ/OMEMO encryption keys (SQLite WAL).
+.TP
+.I ~/.local/share/ward/passwords.json
+File-backed account secrets when keyring storage is unavailable or \fB\-\-setup\-agent\fR is used.
 .TP
 .I ~/.local/share/ward/python
 Libraries Ward installed itself (OMEMO support).
 .TP
+.I ~/.local/share/ward\-profiles/<profile>/
+Isolated profile root created by \fB\-\-profile\fR (\fIconfig/\fR, \fIdata/\fR, \fIstate/\fR,
+\fIcache/\fR).
+.TP
+.I ~/.local/state/ward/ward.sock\fR, \fI~/.local/state/ward/bridge_state.json
+Default Unix socket and persistent per-chat bridge state (or under \fI$WARD_HOME/state/\fR).
+.TP
 .I ~/.cache/ward
-Downloaded files, thumbnails and avatars.
+Downloaded files, thumbnails, and avatars.
 .SH EXAMPLES
 .TP
 .B ward xmpp:alex@example.org?message
-Open a chat with alex@example.org.
+Open a chat with \fIalex@example.org\fR.
 .TP
 .B ward \-\-check
-See what is missing on this machine.
+Check installed libraries, Ward PQ, OMEMO, OpenPGP, and GStreamer availability.
+.TP
+.B ward \-\-profile bot \-\-headless \-\-bridge \-\-harness opencode \-\-workdir ~/bot\-workspaces
+Run a headless bridge in the foreground using profile \fIbot\fR.
+.TP
+.B ward \-\-profile bot \-\-api status
+Query connection, encryption, and unread status from the running headless instance.
 .SH SEE ALSO
 .BR gpg (1),
-.BR prosody (1)
+.BR prosody (1),
+.BR systemctl (1)
 .PP
 https://github.com/Smiley-McSmiles/Ward

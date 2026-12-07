@@ -1,10 +1,11 @@
 # Changelog
 
-## v1.1.4 (2026-12-06)
+## v1.1.4 (2026-12-07)
 
-- **Ward PQ prekey reliability**: Randomly select one-time prekeys (`opk` / `pqopk`) in `ward_pq`, force live bundle fetches when establishing new sessions, and always republish the updated PEP bundle after consuming a prekey.
-- **Bridge key management & turn queueing**: Add admin `keys [refresh / reset] [jid]` command to inspect, refresh, or reset PQ/OMEMO sessions from chat; add per-chat turn queueing (`Queued: N` in `status`), clean process-group `stop` termination, and fix help table formatting.
+- **PQ/OMEMO self-healing & Encryption Diagnostics**: Add automatic PQ/OMEMO session self-healing on decryption failure, a **Repair Ward PQ** action and **Encryption Diagnostics** view in Preferences, and live PEP bundle fetches with random one-time prekey (`opk` / `pqopk`) selection and immediate PEP republishing after prekey consumption.
+- **Bridge persona cards, persistence & turn queueing**: Add TOML persona cards (`models/admin/`, `models/guest/`, `default.toml`), Markdown help menu, `provider` / `harness` / `keys [refresh / reset]` chat commands, persistent per-chat bridge state (`bridge_state.json`), serialized per-chat turn queueing (`Queued: N` in `status`), clean process-group `stop` termination, and OpenCode fixes.
 - **OMEMO & Devices dialog fixes**: Repair orphaned OMEMO device-list entries on startup/refresh, force live PEP refreshes, fix legacy OMEMO carbons and self-chat requests, and polish Libadwaita device status pills.
+- **Self-contained `ward(1)` man page**: Expand `data/ward.1` with complete guides and concrete examples for `--headless`, `--api`, `--mcp` (across `agy`, `opencode`, `claude`, `codex`, `openclaw`, and `hermes`), `--bridge`, `--setup-agent`, sandboxed `--systemd --user` services, TOML persona cards, bridge chat commands, and guest isolation/state paths.
 
 ## v1.1.3 (2026-12-05)
 

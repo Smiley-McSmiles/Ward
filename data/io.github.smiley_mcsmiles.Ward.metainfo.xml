@@ -77,12 +77,13 @@
     <keyword>Messenger</keyword>
   </keywords>
   <releases>
-    <release version="1.1.4" date="2026-12-06">
+    <release version="1.1.4" date="2026-12-07">
       <description>
         <ul>
-          <li>Fix Ward PQ one-time prekey reuse by randomly selecting prekeys and always republishing PEP bundles after consumption</li>
-          <li>Add bridge keys command (keys, keys refresh, keys reset), per-chat turn queueing, and clean process-group stop handling</li>
-          <li>Fix OMEMO device-list repair on startup/refresh and polish Devices dialog status pills</li>
+          <li>Add PQ/OMEMO self-healing, Repair Ward PQ, and Encryption Diagnostics in Preferences, and fix Ward PQ one-time prekey reuse by randomly selecting prekeys and republishing PEP bundles</li>
+          <li>Add bridge TOML persona cards, Markdown help menu, provider/harness/keys commands, persistent bridge state, per-chat turn queueing, and clean process-group stop handling</li>
+          <li>Fix OMEMO device-list repair on startup/refresh, legacy OMEMO carbons, self-chat requests, and Devices dialog status pills</li>
+          <li>Expand the ward(1) man page with complete headless, JSON API, MCP, AI bridge, systemd sandboxing, and persona card documentation</li>
         </ul>
       </description>
     </release>
