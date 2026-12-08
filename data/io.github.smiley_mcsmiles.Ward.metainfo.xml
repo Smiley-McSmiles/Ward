@@ -77,6 +77,13 @@
     <keyword>Messenger</keyword>
   </keywords>
   <releases>
+    <release version="1.1.5" date="2026-12-08">
+      <description>
+        <ul>
+          <li>Improve Ward-to-Ward call interoperability by supplying standard raddr/rport fallbacks for srflx/relay ICE candidates missing rel-addr/rel-port</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.4" date="2026-12-07">
       <description>
         <ul>

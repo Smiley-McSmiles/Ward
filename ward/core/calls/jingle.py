@@ -77,6 +77,8 @@ class Candidate:
                                                      self.priority, self.ip, self.port, self.type)
         if self.rel_addr:
             s += " raddr %s rport %d" % (self.rel_addr, self.rel_port)
+        elif self.type in ("srflx", "relay", "prflx"):
+            s += " raddr %s rport 0" % ("::" if ":" in self.ip else "0.0.0.0")
         return s + " generation %d" % self.generation
 
     @classmethod

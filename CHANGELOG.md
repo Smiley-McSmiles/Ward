@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.1.5 (2026-12-08)
+
+- **Calling Interop**: Tolerate remote `srflx`/`relay`/`prflx` ICE candidates missing `rel-addr`/`rel-port` in Jingle-to-SDP conversion by supplying standard `raddr`/`rport` fallbacks so calls from older mobile clients connect reliably.
+
 ## v1.1.4 (2026-12-07)
 
 - **PQ/OMEMO self-healing & Encryption Diagnostics**: Add automatic PQ/OMEMO session self-healing on decryption failure, a **Repair Ward PQ** action and **Encryption Diagnostics** view in Preferences, and live PEP bundle fetches with random one-time prekey (`opk` / `pqopk`) selection and immediate PEP republishing after prekey consumption.
