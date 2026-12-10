@@ -48,8 +48,20 @@ class Notifier(GObject.Object):
         super().__init__()
         self.core = core
         self._pending: dict[int, int] = {}       # chat id -> messages folded into its notification
+        self._last_sound_at: float | None = None
         core.messaging.connect("received", self._on_received)
         core.chats.connect("removed", lambda _chats, chat: self._pending.pop(chat.id, None))
+
+    def _allow_sound_now(self, now: float | None = None) -> bool:
+        """Throttle message notification sounds using ``notify.sound_cooldown`` (seconds; 0 disables)."""
+        cooldown = max(0, int(self.settings["notify.sound_cooldown"] or 0))
+        if cooldown == 0:
+            return True
+        ts = time.monotonic() if now is None else now
+        if self._last_sound_at is not None and (ts - self._last_sound_at) < cooldown:
+            return False
+        self._last_sound_at = ts
+        return True
 
     @property
     def settings(self):
@@ -137,7 +149,7 @@ class Notifier(GObject.Object):
             if count > 1:
                 body = "%s (+%d)" % (body, count - 1)
         sound = ""
-        if self.settings["notify.sounds"]:
+        if self.settings["notify.sounds"] and self._allow_sound_now():
             sound = "notify.sound_request" if chat.is_request else (
                 "notify.sound_mention" if important else "notify.sound_message")
         return Notification(id="chat-%d" % chat.id, chat_id=chat.id, account_id=chat.account_id, title=title,

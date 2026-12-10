@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.1.6 (2026-12-10)
+
+- **Automatic Attachment Downloads**:
+  - Surfaced **Auto-download attachments** under **Preferences → Chats → Media** (`chats.auto_download_mb`, defaulting to **5 MB** with choices from **Never** up to **100 MB**), with per-account overrides and clean handling when an unknown-size attachment exceeds the cap.
+- **Notifications & UI Polish**:
+  - Added **Minimum time between sounds** (`notify.sound_cooldown`, default **2 s**, `0–60 s`) to avoid simultaneous notification sounds during message bursts.
+  - Replaced plain text entries for **Quiet hours** and **Highlight words** with interactive enable/time-picker and add/remove list widgets.
+  - Consolidated **Storage** into **General** (8 clean Preferences tabs at `760×660`), masked TURN passwords/secrets with `Adw.PasswordEntryRow`, added master-toggle sensitivity dimming, separated Encryption **Status & Diagnostics** and destructive **Reset keys** actions, formatted device protocol labels cleanly, moved **Re-sync history** into the chat menu, and hid developer tools from the main menu unless `advanced.devtools` is enabled.
+
 ## v1.1.5 (2026-12-08)
 
 - **Calling Interop**: Tolerate remote `srflx`/`relay`/`prflx` ICE candidates missing `rel-addr`/`rel-port` in Jingle-to-SDP conversion by supplying standard `raddr`/`rport` fallbacks so calls from older mobile clients connect reliably.

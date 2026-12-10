@@ -141,11 +141,6 @@ class ConversationView(Gtk.Box):
         self.sidebar_button = Gtk.Button(icon_name="sidebar-show-symbolic", css_classes=["flat"])
         self.sidebar_button.connect("clicked", lambda *_: self.window.toggle_sidebar())
         self.header.pack_start(self.sidebar_button)
-        self.resync_button = Gtk.Button(icon_name="view-refresh-symbolic", css_classes=["flat"],
-                                        tooltip_text=_("Re-sync chat history from the server"),
-                                        sensitive=False)
-        self.resync_button.connect("clicked", lambda *_: self._resync_history())
-        self.header.pack_start(self.resync_button)
         self.window.split.connect("notify::show-sidebar", lambda *_: self._update_sidebar_button())
         self._update_sidebar_button()
         self.title_button = Gtk.Button(css_classes=["flat"])
@@ -159,7 +154,7 @@ class ConversationView(Gtk.Box):
         texts.append(self.subtitle_label)
         tb.append(texts)
         self.title_button.set_child(tb)
-        self.title_button.set_tooltip_text(_("Details"))
+        self.title_button.set_tooltip_text(_("Chat details"))
         self.title_button.connect("clicked", lambda *_: self.show_details())
         self.header.set_title_widget(self.title_button)
         self._update_sidebar_button()
@@ -398,6 +393,7 @@ class ConversationView(Gtk.Box):
         self.insert_action_group("msg", group)
         chat_group = Gio.SimpleActionGroup()
         for name, cb in (("details", self.show_details), ("search", lambda: self.search_button.set_active(True)),
+                         ("resync", self._resync_history),
                          ("pin", lambda: self._toggle_flag("pinned")),
                          ("archive", lambda: self._toggle_flag("archived")),
                          ("mute", lambda: self._mute(-1)), ("mute-hour", lambda: self._mute(3600)),
@@ -1321,7 +1317,6 @@ class ConversationView(Gtk.Box):
             "enc-pq" if meth == "pq" else "enc-omemo"
         )
         self.composer.set_encryption_class(enc_cls)
-        self.resync_button.set_sensitive(chat is not None)
 
     def _update_banner(self) -> None:
         chat = self.chat
@@ -1399,6 +1394,7 @@ class ConversationView(Gtk.Box):
         sec = Gio.Menu()
         sec.append(_("Details"), "chat.details")
         sec.append(_("Search"), "chat.search")
+        sec.append(_("Re-sync history"), "chat.resync")
         if chat.type == "groupchat":
             sec.append(_("Invite…"), "chat.invite")
         menu.append_section(None, sec)

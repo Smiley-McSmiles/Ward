@@ -131,6 +131,7 @@ class ContactDetails(BaseDialog):
         block.connect("activated", lambda *_: self._block(not blocked))
         danger.add(block)
         clear = Adw.ActionRow(title=_("Clear history…"), activatable=True)
+        clear.add_css_class("error")
         clear.connect("activated", lambda *_: window.conversation._clear_history())
         danger.add(clear)
         forget = Adw.ActionRow(title=_("Forget encryption keys…"), activatable=True)
@@ -319,9 +320,12 @@ class GroupDetails(BaseDialog):
             if chat.our_affiliation == "owner":
                 conf = Adw.ActionRow(title=_("Group settings…"), activatable=True,
                                      subtitle=_("Name, description, who can join, history"))
+                conf.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
                 conf.connect("activated", lambda *_: RoomConfigDialog(window, chat).present(self.toasts))
                 admin.add(conf)
-            members = Adw.ActionRow(title=_("Members and bans…"), activatable=True)
+            members = Adw.ActionRow(title=_("Members and bans…"), activatable=True,
+                                    subtitle=_("Manage owners, admins, members, and banned users"))
+            members.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
             members.connect("activated", lambda *_: AffiliationsDialog(window, chat).present(self.toasts))
             admin.add(members)
 

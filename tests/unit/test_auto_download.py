@@ -40,10 +40,37 @@ def run_auto(monkeypatch, run, account, chat, msg):
     return calls
 
 
-def test_one_auto_download_limit_defaults_to_one_mb() -> None:
+def test_one_auto_download_limit_defaults_to_five_mb() -> None:
+    global_spec = schema.SPECS["chats.auto_download_mb"]
+    assert global_spec.type == "choice" and global_spec.default == 5
+    assert global_spec.page == "chats" and global_spec.group == "Media"
     spec = schema.ACCOUNT_SPECS["autodownload_mb"]
-    assert spec.type == "int" and spec.default == 1 and spec.unit == "MB"
+    assert spec.type == "int" and spec.default == 5 and spec.unit == "MB"
     assert "autodownload_files_mb" not in schema.ACCOUNT_SPECS
+
+
+def test_global_preference_used_when_account_has_no_override(monkeypatch, run) -> None:
+    account = FakeAccount()
+    chat = SimpleNamespace(account_id=1, is_request=False, type="chat", jid="bob@example.org")
+    msg = SimpleNamespace(outgoing=True, attachments=[
+        AttachmentItem(id=1, mime="image/png", size=4_500_000),
+        AttachmentItem(id=2, mime="video/mp4", size=6_000_000),
+    ])
+    calls = []
+
+    async def fake_download(_self, _chat, _msg, att, max_bytes=None):
+        calls.append((att.id, max_bytes))
+
+    pending = []
+    monkeypatch.setattr(FileService, "download", fake_download)
+    monkeypatch.setattr(files.aio, "spawn", pending.append)
+    core = SimpleNamespace(accounts=SimpleNamespace(get=lambda _id: account),
+                           settings={"privacy.stranger_media": True, "chats.auto_download_mb": 5},
+                           roster=SimpleNamespace(contacts=SimpleNamespace(get=lambda *_a: None)))
+    run(FileService(core).auto_download(chat, msg))
+    for coro in pending:
+        run(coro)
+    assert calls == [(1, 5_000_000)]
 
 
 def test_auto_download_uses_one_limit_for_all_kinds(monkeypatch, run, tmp_path) -> None:

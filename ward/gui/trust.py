@@ -83,6 +83,25 @@ TRUST_CHOICES = (("verified", "VERIFIED", "Verified", "You compared the fingerpr
                  ("distrusted", "DISTRUSTED", "Distrusted", "This device gets no messages"))
 
 
+def _format_device_versions(raw: str) -> str:
+    mapping = {
+        "pq": _("Ward PQ"),
+        "pqxdh": _("Ward PQ"),
+        "spqr": _("Ward PQ"),
+        "omemo2": _("OMEMO 2"),
+        "omemo": _("OMEMO (legacy)"),
+        "omemo-legacy": _("OMEMO (legacy)"),
+    }
+    labels: list[str] = []
+    for part in (p.strip() for p in raw.split(",")):
+        if not part:
+            continue
+        lbl = mapping.get(part, part)
+        if lbl not in labels:
+            labels.append(lbl)
+    return ", ".join(labels) if labels else raw
+
+
 class DevicesDialog(BaseDialog):
     """Devices and keys of one address.  For our own address: this device's fingerprint and QR code, and our
     other devices (which can be removed)."""
@@ -136,36 +155,53 @@ class DevicesDialog(BaseDialog):
                 self.pgp_group.set_header_suffix(imp)
         self._rm_row: Adw.ActionRow | None = None
         if self.own and omemo_ok:
-            tools = self.group(_("Manage"), _("Back up this device's encryption keys before reinstalling Ward or "
-                                              "moving to another computer"))
+            backup = self.group(_("Backup & Restore"),
+                                _("Back up this device's encryption keys before reinstalling Ward or "
+                                  "moving to another computer"))
+            expd = Adw.ActionRow(title=_("Export this device…"), activatable=True,
+                                 subtitle=_("Its OMEMO identity and sessions, in a passphrase-protected file"))
+            expd.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+            expd.connect("activated", lambda *_: self._export_device())
+            backup.add(expd)
+            impd = Adw.ActionRow(title=_("Import a device…"), activatable=True,
+                                 subtitle=_("Restore an exported device; use it on one computer only"))
+            impd.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+            impd.connect("activated", lambda *_: self._import_device())
+            backup.add(impd)
+            exp = Adw.ActionRow(title=_("Export trust decisions…"), activatable=True,
+                                subtitle=_("A passphrase-protected file to move them to another computer"))
+            exp.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+            exp.connect("activated", lambda *_: self._export())
+            backup.add(exp)
+            imp = Adw.ActionRow(title=_("Import trust decisions…"), activatable=True,
+                                subtitle=_("Restore verified and trusted device decisions from a backup"))
+            imp.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+            imp.connect("activated", lambda *_: self._import())
+            backup.add(imp)
+
+            reset_grp = self.group(_("Maintenance & Reset"),
+                                   _("Clean up stale devices or replace this device's encryption keys"))
             rm = Adw.ActionRow(title=_("Remove inactive devices"), activatable=True,
                                subtitle=_("Compare with the server and remove stale keys & bundles"))
             rm.connect("activated", lambda *_: self._remove_inactive())
-            tools.add(rm)
+            reset_grp.add(rm)
             self._rm_row = rm
-            expd = Adw.ActionRow(title=_("Export this device…"), activatable=True,
-                                 subtitle=_("Its OMEMO identity and sessions, in a passphrase-protected file"))
-            expd.connect("activated", lambda *_: self._export_device())
-            tools.add(expd)
-            impd = Adw.ActionRow(title=_("Import a device…"), activatable=True,
-                                 subtitle=_("Restore an exported device; use it on one computer only"))
-            impd.connect("activated", lambda *_: self._import_device())
-            tools.add(impd)
             cleg = Adw.ActionRow(title=_("Remove legacy OMEMO…"), activatable=True,
                                  subtitle=_("Delete this device's legacy (0.3) keys, bundle and device list entry"))
+            cleg.add_css_class("error")
             cleg.connect("activated", lambda *_: self._forget_legacy())
-            tools.add(cleg)
+            reset_grp.add(cleg)
             rst = Adw.ActionRow(title=_("Reset OMEMO identity…"), activatable=True,
                                 subtitle=_("Start over with a new identity; contacts must verify this device again"))
+            rst.add_css_class("error")
             rst.connect("activated", lambda *_: self._reset_identity())
-            tools.add(rst)
-            exp = Adw.ActionRow(title=_("Export trust decisions…"), activatable=True,
-                                subtitle=_("A passphrase-protected file to move them to another computer"))
-            exp.connect("activated", lambda *_: self._export())
-            tools.add(exp)
-            imp = Adw.ActionRow(title=_("Import trust decisions…"), activatable=True)
-            imp.connect("activated", lambda *_: self._import())
-            tools.add(imp)
+            reset_grp.add(rst)
+            if pq_ok:
+                rst_pq = Adw.ActionRow(title=_("Reset Ward PQ identity…"), activatable=True,
+                                       subtitle=_("Start over with a new post-quantum identity"))
+                rst_pq.add_css_class("error")
+                rst_pq.connect("activated", lambda *_: self._reset_pq_identity())
+                reset_grp.add(rst_pq)
         if not self.own and (omemo_ok or pq_ok):
             tools = self.group(_("Manage"))
             forget = Adw.ActionRow(title=_("Forget encryption keys…"), activatable=True,
@@ -175,9 +211,10 @@ class DevicesDialog(BaseDialog):
             forget.connect("activated", lambda *_: self._forget_contact())
             tools.add(forget)
         if self.own and pq_ok and not omemo_ok:
-            pq_tools = self.group(_("Manage Ward PQ"))
+            pq_tools = self.group(_("Reset keys"))
             rst_pq = Adw.ActionRow(title=_("Reset Ward PQ identity…"), activatable=True,
                                    subtitle=_("Start over with a new post-quantum identity"))
+            rst_pq.add_css_class("error")
             rst_pq.connect("activated", lambda *_: self._reset_pq_identity())
             pq_tools.add(rst_pq)
         self._load_seq = 0
@@ -344,7 +381,7 @@ class DevicesDialog(BaseDialog):
 
     def _device_row(self, d: DeviceItem, session) -> Gtk.Widget:
         title = d.label or (_("This device") if d.this_device else _("Device %d") % d.device_id)
-        sub = [d.versions] if d.versions else []
+        sub = [_format_device_versions(d.versions)] if d.versions else []
         if not d.fingerprint:
             sub.append(_("invalid identity key"))
         if d.this_device:

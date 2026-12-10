@@ -63,21 +63,7 @@ class Sidebar(Gtk.Box):
         self.account_button.set_popover(self.account_popover)
         header.pack_start(self.account_button)
 
-        main_menu = Gio.Menu()
-        sec = Gio.Menu()
-        sec.append(_("Preferences"), "app.preferences")
-        sec.append(_("Keyboard Shortcuts"), "win.show-help-overlay")
-        sec.append(_("About Ward"), "app.about")
-        main_menu.append_section(None, sec)
-        tools = Gio.Menu()
-        tools.append(_("Server administration"), "win.admin")
-        tools.append(_("XML console"), "win.xml-console")
-        tools.append(_("Service discovery"), "win.disco")
-        main_menu.append_section(None, tools)
-        sec = Gio.Menu()
-        sec.append(_("Quit"), "app.quit")
-        main_menu.append_section(None, sec)
-        self.main_menu_button = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=main_menu,
+        self.main_menu_button = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=self._build_main_menu(),
                                                tooltip_text=_("Main menu"), primary=True)
         header.pack_end(self.main_menu_button)
         new_menu = Gio.Menu()
@@ -87,7 +73,7 @@ class Sidebar(Gtk.Box):
         new_menu.append(_("Join group or channel"), "win.join-group")
         new_menu.append(_("Add contact"), "win.add-contact")
         self.new_button = Gtk.MenuButton(icon_name="list-add-symbolic", menu_model=new_menu,
-                                         tooltip_text=_("New chat"))
+                                         tooltip_text=_("New chat, group, or contact"))
         header.pack_end(self.new_button)
 
         # connection problems of any account
@@ -711,9 +697,29 @@ class Sidebar(Gtk.Box):
         self.requests_button.set_visible(n > 0)
         self.requests_label.set_text(ngettext("%d request", "%d requests", n) % n)
 
+    def _build_main_menu(self) -> Gio.Menu:
+        main_menu = Gio.Menu()
+        sec = Gio.Menu()
+        sec.append(_("Preferences"), "app.preferences")
+        sec.append(_("Keyboard Shortcuts"), "win.show-help-overlay")
+        sec.append(_("About Ward"), "app.about")
+        main_menu.append_section(None, sec)
+        tools = Gio.Menu()
+        tools.append(_("Server administration"), "win.admin")
+        if self.settings["advanced.devtools"]:
+            tools.append(_("XML console"), "win.xml-console")
+            tools.append(_("Service discovery"), "win.disco")
+        main_menu.append_section(None, tools)
+        sec = Gio.Menu()
+        sec.append(_("Quit"), "app.quit")
+        main_menu.append_section(None, sec)
+        return main_menu
+
     def _on_setting(self, _s, key: str) -> None:
         if key == "appearance.list_density":
             self._update_density()
+        elif key == "advanced.devtools":
+            self.main_menu_button.set_menu_model(self._build_main_menu())
         elif key.startswith("appearance.") or key == "chats.show_typing":
             for row in list(self._chat_rows):
                 row._update(force=True)

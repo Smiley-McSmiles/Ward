@@ -103,7 +103,28 @@ def spec_row(spec: schema.Spec, value, on_change) -> Gtk.Widget | None:
         return _sound_row(spec, title, value, on_change)
     if spec.type == "device":
         return _device_row(spec, title, subtitle, value, on_change)
-    if spec.type in ("str", "list", "time_range"):
+    if spec.type == "time_range":
+        return _time_range_row(spec, title, subtitle, value, on_change)
+    if spec.type == "password":
+        row = Adw.PasswordEntryRow(title=title, text=str(value or ""), show_apply_button=True)
+        if subtitle:
+            row.set_tooltip_text(subtitle)
+
+        def apply_pw(r):
+            try:
+                v = schema.coerce(spec, r.get_text().strip())
+            except ValueError as e:
+                r.add_css_class("error")
+                compat.toast(r, str(e))
+                return
+            r.remove_css_class("error")
+            on_change(v)
+
+        row.connect("apply", apply_pw)
+        return row
+    if spec.type == "list" and spec.key == "notify.highlight_words":
+        return _word_list_row(spec, title, subtitle, value, on_change)
+    if spec.type in ("str", "list"):
         text = ", ".join(value) if isinstance(value, list) else str(value or "")
         if spec.type == "list" and value and all(len(v) <= 4 for v in value):
             text = " ".join(value)     # emoji lists read better with spaces
@@ -129,6 +150,128 @@ def spec_row(spec: schema.Spec, value, on_change) -> Gtk.Widget | None:
         row.connect("apply", apply)
         return row
     return None
+
+
+def _two_digit_spin(lo: int, hi: int, step: int, initial: int) -> Gtk.SpinButton:
+    adj = Gtk.Adjustment(value=initial, lower=lo, upper=hi, step_increment=step, page_increment=step * 2)
+    spin = Gtk.SpinButton(adjustment=adj, digits=0, numeric=True, wrap=True, width_chars=2,
+                          valign=Gtk.Align.CENTER)
+
+    def _fmt(s):
+        s.set_text("%02d" % int(round(s.get_value())))
+        return True
+
+    spin.connect("output", _fmt)
+    spin.set_text("%02d" % initial)
+    return spin
+
+
+def _time_range_row(spec: schema.Spec, title: str, subtitle: str, value, on_change) -> Gtk.Widget:
+    """Interactive daily quiet-hours toggle + From/Until 24-hour time pickers."""
+    raw = str(value or "").strip()
+    parsed = schema.parse_time_range(raw) if raw else None
+    enabled = parsed is not None
+    start_mins, end_mins = parsed if parsed is not None else (22 * 60, 7 * 60)
+    sh0, sm0 = divmod(start_mins, 60)
+    eh0, em0 = divmod(end_mins, 60)
+
+    def _sub(on: bool, sh: int, sm: int, eh: int, em: int) -> str:
+        if on:
+            return _("Active daily from %02d:%02d to %02d:%02d") % (sh, sm, eh, em)
+        return _("Off — %s") % subtitle if subtitle else _("Off")
+
+    row = Adw.ExpanderRow(title=title, subtitle=_sub(enabled, sh0, sm0, eh0, em0),
+                          show_enable_switch=True, enable_expansion=enabled, expanded=False)
+    start_h = _two_digit_spin(0, 23, 1, sh0)
+    start_m = _two_digit_spin(0, 59, 5, sm0)
+    end_h = _two_digit_spin(0, 23, 1, eh0)
+    end_m = _two_digit_spin(0, 59, 5, em0)
+
+    for label, sub, h_spin, m_spin in (
+        (_("From"), _("Start time (24-hour, e.g. 22:00)"), start_h, start_m),
+        (_("Until"), _("End time (24-hour, e.g. 07:00)"), end_h, end_m),
+    ):
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER)
+        box.append(h_spin)
+        box.append(Gtk.Label(label=":"))
+        box.append(m_spin)
+        child = Adw.ActionRow(title=label, subtitle=sub)
+        child.add_suffix(box)
+        row.add_row(child)
+
+    def _emit(*_args) -> None:
+        on = bool(row.get_enable_expansion())
+        sh, sm = int(round(start_h.get_value())), int(round(start_m.get_value()))
+        eh, em = int(round(end_h.get_value())), int(round(end_m.get_value()))
+        row.set_subtitle(_sub(on, sh, sm, eh, em))
+        on_change("%02d:%02d-%02d:%02d" % (sh, sm, eh, em) if on else "")
+
+    def _on_toggle(r, _pspec) -> None:
+        if r.get_enable_expansion():
+            r.set_expanded(True)
+        _emit()
+
+    row.connect("notify::enable-expansion", _on_toggle)
+    for spin in (start_h, start_m, end_h, end_m):
+        spin.connect("value-changed", _emit)
+    return row
+
+
+def _word_list_row(spec: schema.Spec, title: str, subtitle: str, value, on_change) -> Gtk.Widget:
+    """Interactive expandable word list with add entry and one-click remove buttons."""
+    words = [str(v).strip() for v in (value or []) if str(v).strip()]
+    item_rows: list[Gtk.Widget] = []
+
+    def _sub() -> str:
+        if not words:
+            return subtitle
+        return _("Active: %s — your nickname always counts") % ", ".join(words)
+
+    row = Adw.ExpanderRow(title=title, subtitle=_sub())
+    add_entry = Adw.EntryRow(title=_("Add word or phrase (e.g. urgent, deploy)"), show_apply_button=True)
+    row.add_row(add_entry)
+
+    def _rebuild() -> None:
+        for old in item_rows:
+            row.remove(old)
+        item_rows.clear()
+        row.set_subtitle(_sub())
+        for word in list(words):
+            item = Adw.ActionRow(title=word)
+            btn = Gtk.Button(icon_name="window-close-symbolic", tooltip_text=_("Remove"),
+                             valign=Gtk.Align.CENTER, css_classes=["flat", "circular"])
+
+            def _remove(_b, target=word):
+                if target in words:
+                    words.remove(target)
+                    on_change(list(words))
+                    _rebuild()
+
+            btn.connect("clicked", _remove)
+            item.add_suffix(btn)
+            row.add_row(item)
+            item_rows.append(item)
+
+    def _add(entry) -> None:
+        raw = entry.get_text().strip()
+        if not raw:
+            return
+        changed = False
+        existing_lower = {w.lower() for w in words}
+        for part in raw.split(","):
+            w = part.strip()
+            if w and w.lower() not in existing_lower:
+                words.append(w)
+                existing_lower.add(w.lower())
+                changed = True
+        entry.set_text("")
+        if changed:
+            on_change(list(words))
+            _rebuild()
+
+    add_entry.connect("apply", _add)
+    _rebuild()
+    return row
 
 
 def _sound_row(spec: schema.Spec, title: str, value, on_change) -> Gtk.Widget:
@@ -232,7 +375,13 @@ def build_groups(page: Adw.PreferencesPage, specs: list[tuple[str, schema.Spec]]
                 rows[key] = row
             if spec.advanced:
                 if advanced is None:
-                    advanced = Adw.ExpanderRow(title=_("Advanced"))
+                    if gname == "Network":
+                        advanced = Adw.ExpanderRow(
+                            title=_("Manual STUN/TURN & relay"),
+                            subtitle=_("Custom relay servers, credentials, and force-relay options"),
+                        )
+                    else:
+                        advanced = Adw.ExpanderRow(title=_("Advanced"))
                 advanced.add_row(row)
             else:
                 g.add(row)
@@ -254,13 +403,51 @@ class Preferences:
             p = Adw.PreferencesPage(title=_(title), icon_name=icon, name=key)
             self.pages[key] = p
             specs = [(k, s) for k, s in schema.SPECS.items() if s.page == key]
-            groups = build_groups(p, specs, lambda k: self.settings[k], self._set)
+            page_rows: dict[str, Gtk.Widget] = {}
+            groups = build_groups(p, specs, lambda k: self.settings[k], self._set, page_rows)
             extra = getattr(self, "_page_" + key, None)
             if extra is not None:
                 extra(p, groups)
+            self._wire_sensitivity(key, groups, page_rows)
             self.d.add(p)
-        if page in self.pages:
-            self.d.set_visible_page_name(page)
+        target = "general" if page == "storage" else page
+        if target in self.pages:
+            self.d.set_visible_page_name(target)
+
+    @staticmethod
+    def _wire_switch(switch_row: Gtk.Widget | None, targets: list[Gtk.Widget]) -> None:
+        if switch_row is None or not isinstance(switch_row, Adw.SwitchRow) or not targets:
+            return
+
+        def apply(active: bool) -> None:
+            for t in targets:
+                t.set_sensitive(active)
+
+        apply(bool(switch_row.get_active()))
+        switch_row.connect("notify::active", lambda r, _p: apply(bool(r.get_active())))
+
+    def _wire_sensitivity(self, page_key: str, groups: dict, rows: dict[str, Gtk.Widget]) -> None:
+        if page_key == "chats":
+            langs = rows.get("chats.spell_languages")
+            if langs is not None:
+                self._wire_switch(rows.get("chats.spellcheck"), [langs])
+        elif page_key == "notifications":
+            targets = [rows[k] for k in ("notify.content", "notify.hide_encrypted", "notify.groups",
+                                         "notify.highlight_words", "notify.quiet_hours", "notify.badge")
+                       if k in rows]
+            if "Sounds" in groups:
+                targets.append(groups["Sounds"])
+            self._wire_switch(rows.get("notify.enabled"), targets)
+            sound_targets = [rows[k] for k in ("notify.sound_cooldown", "notify.sound_message",
+                                               "notify.sound_mention", "notify.sound_request")
+                             if k in rows]
+            self._wire_switch(rows.get("notify.sounds"), sound_targets)
+        elif page_key == "calls":
+            targets = [groups[g] for g in ("Audio", "Network", "Sounds") if g in groups]
+            self._wire_switch(rows.get("calls.enabled"), targets)
+        elif page_key == "encryption":
+            targets = [rows[k] for k in ("pgp.use_gpgman", "pgp.gpg_binary", "pgp.gnupg_home") if k in rows]
+            self._wire_switch(rows.get("pgp.enabled"), targets)
 
     def present(self, parent: Gtk.Widget) -> None:
         compat.present_preferences(self.d, parent)
@@ -318,11 +505,11 @@ class Preferences:
         widgets.run(widget, go(), error=_("TURN test failed"))
 
     def _page_general(self, page, groups) -> None:
-        if paths.in_flatpak():
-            return
-        g = groups.get("Running")
-        if g is not None and not self.window.app.background_supported():
-            g.set_description(_("Your desktop may stop apps running in the background"))
+        if not paths.in_flatpak():
+            g = groups.get("Running")
+            if g is not None and not self.window.app.background_supported():
+                g.set_description(_("Your desktop may stop apps running in the background"))
+        self._populate_storage(page, groups)
 
     def _page_accounts(self, page, groups) -> None:
         self.accounts_group = Adw.PreferencesGroup(title=_("Accounts"))
@@ -359,9 +546,10 @@ class Preferences:
             self._account_rows.append(row)
 
     def _page_encryption(self, page, groups) -> None:
-        enc = groups.get("Encryption")
+        status_grp = Adw.PreferencesGroup(title=_("Status & Diagnostics"))
+        page.add(status_grp)
         pq = getattr(self.core, "pq", None)
-        if enc is not None and pq is not None:
+        if pq is not None:
             pq_row = Adw.ActionRow(
                 title=_("Ward PQ (PQXDH + SPQR)"),
                 subtitle=_("Post-quantum backend active") if pq.available else _("Rust PQ library not built"),
@@ -369,7 +557,7 @@ class Preferences:
             pq_row.add_suffix(Gtk.Image.new_from_icon_name(
                 "emblem-ok-symbolic" if pq.available else "dialog-information-symbolic"
             ))
-            enc.add(pq_row)
+            status_grp.add(pq_row)
             if pq.available:
                 repair_row = Adw.ActionRow(
                     title=_("Repair Ward PQ"),
@@ -378,29 +566,33 @@ class Preferences:
                 )
                 repair_row.add_suffix(Gtk.Image.new_from_icon_name("view-refresh-symbolic"))
                 repair_row.connect("activated", lambda *_: self._pick_account_then(self._repair_pq))
-                enc.add(repair_row)
-        if enc is not None:
-            diag_row = Adw.ActionRow(
-                title=_("Encryption Diagnostics"),
-                subtitle=_("Check live PEP device lists, prekey health, and recent encryption errors"),
-                activatable=True,
-            )
-            diag_row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
-            diag_row.connect("activated", lambda *_: self._pick_account_then(self._show_diagnostics))
-            enc.add(diag_row)
+                status_grp.add(repair_row)
+        diag_row = Adw.ActionRow(
+            title=_("Encryption Diagnostics"),
+            subtitle=_("Check live PEP device lists, prekey health, and recent encryption errors"),
+            activatable=True,
+        )
+        diag_row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+        diag_row.connect("activated", lambda *_: self._pick_account_then(self._show_diagnostics))
+        status_grp.add(diag_row)
         if self.core.omemo is None or not deps.legacy_omemo_available():
-            if enc is not None:
-                row = Adw.ActionRow(title=_("Install encryption support…") if self.core.omemo is None
-                                    else _("Add legacy OMEMO for older apps…"), activatable=True,
-                                    subtitle=_("Downloads the OMEMO libraries into Ward's own folder"))
-                row.add_suffix(Gtk.Image.new_from_icon_name("folder-download-symbolic"))
-                row.connect("activated", lambda *_: self.window.app.install_encryption(self.d))
-                enc.add(row)
-        g = Adw.PreferencesGroup(title=_("Your devices"))
+            row = Adw.ActionRow(title=_("Install encryption support…") if self.core.omemo is None
+                                else _("Add legacy OMEMO for older apps…"), activatable=True,
+                                subtitle=_("Downloads the OMEMO libraries into Ward's own folder"))
+            row.add_suffix(Gtk.Image.new_from_icon_name("folder-download-symbolic"))
+            row.connect("activated", lambda *_: self.window.app.install_encryption(self.d))
+            status_grp.add(row)
+        g = Adw.PreferencesGroup(
+            title=_("Your devices"),
+            description=_("Compare fingerprints, show QR codes, or back up encryption keys"),
+        )
         page.add(g)
-        for acc in self.core.accounts.list():
-            row = Adw.ActionRow(title=widgets.escape(acc.display_name), subtitle=_("Fingerprints, QR code, trust "
-                                                                                    "export"), activatable=True)
+        accounts = self.core.accounts.list()
+        if not accounts:
+            g.add(Adw.ActionRow(title=_("No accounts")))
+        for acc in accounts:
+            row = Adw.ActionRow(title=widgets.escape(acc.display_name), subtitle=widgets.escape(acc.jid),
+                                activatable=True)
             row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
             row.connect("activated", lambda _r, a=acc: self._own_devices(a))
             g.add(row)
@@ -478,9 +670,11 @@ class Preferences:
     def _show_diagnostics(self, acc: AccountItem) -> None:
         EncryptionDiagnosticsDialog(self.window, acc).present(self.d)
 
-    def _page_storage(self, page, groups) -> None:
-        g = Adw.PreferencesGroup(title=_("Usage"))
-        page.add(g)
+    def _populate_storage(self, page, groups) -> None:
+        g = groups.get("Storage")
+        if g is None:
+            g = Adw.PreferencesGroup(title=_("Storage"))
+            page.add(g)
         cache = Adw.ActionRow(title=_("Cache"), subtitle="…")
         clear = Gtk.Button(label=_("Clear"), valign=Gtk.Align.CENTER)
         cache.add_suffix(clear)
@@ -657,7 +851,13 @@ class AccountPage:
 
         specs = [(k, s) for k, s in schema.ACCOUNT_SPECS.items() if s.type != "json" and k not in ("pgp_key",)]
         self.rows: dict[str, Gtk.Widget] = {}
-        groups = build_groups(page, specs, acc.option, self._set, self.rows)
+
+        def _acc_get(k: str):
+            if k == "autodownload_mb" and "autodownload_mb" not in (acc.options or {}):
+                return self.core.settings["chats.auto_download_mb"]
+            return acc.option(k)
+
+        groups = build_groups(page, specs, _acc_get, self._set, self.rows)
         self._proxy_rows(acc.option("proxy"))
         conn = groups.get("Connection")
         if conn is not None:
@@ -669,17 +869,29 @@ class AccountPage:
             self._pins(sec)
         if self.core.pgp is not None and self.core.settings["pgp.enabled"]:
             self._pgp_group(page)
-        actions = Adw.PreferencesGroup()
+        actions = Adw.PreferencesGroup(title=_("Account"))
         page.add(actions)
-        for title, cb, css in ((_("Profile…"), lambda: self.window.show_profile(acc), ""),
-                               (_("Your devices and keys…"), lambda: prefs._own_devices(acc), ""),
-                               (_("Server administration…"), self._admin, ""),
-                               (_("Remove account from Ward…"), self._remove, "error")):
-            r = Adw.ActionRow(title=title, activatable=True)
-            if css:
-                r.add_css_class(css)
+        for title, sub, cb in (
+            (_("Profile…"), _("Avatar, display name, and public details"), lambda: self.window.show_profile(acc)),
+            (_("Your devices and keys…"), _("Fingerprints, QR verification, and key backups"),
+             lambda: prefs._own_devices(acc)),
+            (_("Server administration…"), _("Ad-hoc commands provided by your XMPP server"), self._admin),
+        ):
+            r = Adw.ActionRow(title=title, subtitle=sub, activatable=True)
+            r.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
             r.connect("activated", lambda *_a, cb=cb: cb())
             actions.add(r)
+        danger = Adw.PreferencesGroup()
+        page.add(danger)
+        rm = Adw.ActionRow(
+            title=_("Remove account from Ward…"),
+            subtitle=_("Deletes local history and keys; your account stays on the server"),
+            activatable=True,
+        )
+        rm.add_css_class("error")
+        rm.add_suffix(Gtk.Image.new_from_icon_name("user-trash-symbolic"))
+        rm.connect("activated", lambda *_a: self._remove())
+        danger.add(rm)
         self.page = compat.subpage(acc.jid, page)
         acc_ref = weakref.ref(acc)
         page_ref = weakref.ref(self.page)

@@ -15,7 +15,7 @@ def test_files_are_auto_downloaded_whether_the_chat_is_open(trust_test_ca, tmp_p
             for core in (alice, bob):
                 core.settings.set("encryption.default", "off")
             a, b = account(alice), account(bob)
-            assert b.option("autodownload_mb") == 1
+            assert b.option("autodownload_mb") == 5
             await befriend(alice, bob)
             chat = await alice.open_chat(a, b.jid)
 

@@ -170,9 +170,12 @@ def preferences_dialog():
     if HAS_PREFS_DIALOG:
         d = Adw.PreferencesDialog()
         d.set_search_enabled(True)
+        d.set_content_width(760)
+        d.set_content_height(660)
         return d
     w = Adw.PreferencesWindow()
     w.set_search_enabled(True)
+    w.set_default_size(760, 660)
     w.set_modal(True)
     return w
 

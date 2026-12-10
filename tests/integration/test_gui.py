@@ -259,7 +259,7 @@ def test_register_group_and_dialogs(app, prosody, run, errors):
             dlg.dialog.close() if hasattr(dlg, "dialog") else dlg.close()
         p = prefs.Preferences(w)
         p.present(w)
-        for key in ("appearance", "chats", "notifications", "accounts", "encryption", "storage", "advanced"):
+        for key in ("appearance", "chats", "calls", "notifications", "accounts", "encryption", "advanced"):
             p.d.set_visible_page_name(key)
             await _settle(0.2)
         app.core.settings["pgp.enabled"] = True

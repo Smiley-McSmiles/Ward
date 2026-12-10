@@ -399,7 +399,12 @@ class FileService(GObject.Object):
             return dest
         except Exception as e:
             log.info("download of %s failed: %s", https_url, e)
-            att.update(state="failed", error=str(e))
+            # If an automatic download stopped because the file exceeded max_bytes, leave it
+            # in "remote" state so the user sees a normal download button instead of "Failed".
+            if max_bytes is not None and isinstance(e, http.HttpError) and "larger than" in str(e).lower():
+                att.update(state="remote", error="")
+            else:
+                att.update(state="failed", error=str(e))
             self._sync_attachment(chat, msg, att)
             for p in (tmp, dest + ".part", tmp + ".part"):
                 with contextlib.suppress(OSError):
@@ -422,14 +427,28 @@ class FileService(GObject.Object):
                 cur.attachments_rev += 1
                 break
 
+    def effective_auto_download_bytes(self, acc: AccountItem) -> int:
+        """Per-account override if explicitly configured, else global Preferences → Chats → Media limit."""
+        opts = getattr(acc, "options", None) or {}
+        if "autodownload_mb" in opts:
+            mb = int(opts["autodownload_mb"] or 0)
+        else:
+            settings = getattr(self.core, "settings", None)
+            if settings is not None and "chats.auto_download_mb" in settings:
+                mb = int(settings["chats.auto_download_mb"] or 0)
+            else:
+                mb = int(acc.option("autodownload_mb") or 0)
+        return max(0, mb) * 1000 * 1000
+
     async def auto_download(self, chat: ChatItem, msg: MessageItem) -> None:
-        """Media and other files from contacts, each up to the account's limit; nothing from strangers."""
-        if not msg.__dict__.get("_attachments"):
+        """Media and other files from contacts, each up to the configured limit; nothing from strangers."""
+        atts = msg.__dict__.get("_attachments") if isinstance(msg, MessageItem) else getattr(msg, "attachments", None)
+        if not atts:
             return
         acc = self.core.accounts.get(chat.account_id)
         if acc is None:
             return
-        limit = int(acc.option("autodownload_mb") or 0) * 1000 * 1000
+        limit = self.effective_auto_download_bytes(acc)
         if limit <= 0:
             return
         if chat.is_request and not self.core.settings["privacy.stranger_media"]:
